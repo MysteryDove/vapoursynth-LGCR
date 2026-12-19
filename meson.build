@@ -1,7 +1,7 @@
 project(
     'lgcr',
     'cpp',
-    version: '2.1',
+    version: '2.2',
     meson_version: '>=1.2.0',
     default_options: [
         'cpp_std=c++17',

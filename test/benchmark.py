@@ -472,6 +472,42 @@ def request_frame_async(node, n):
     return future
 
 
+def drain_cuda_slots():
+    # The plugin statically links cudart. Use the driver already in this
+    # process to fence its primary context, including independent streams.
+    import ctypes as ct
+
+    if os.name == "nt":
+        driver = ct.WinDLL("nvcuda.dll", winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+    else:
+        driver = ct.CDLL("libcuda.so.1", mode=os.RTLD_NOLOAD)
+
+    def check(status):
+        if status:
+            raise RuntimeError(f"CUDA benchmark drain failed with driver error {status}")
+
+    # VS workers own the current context, not necessarily this Python thread.
+    count, flags, active = ct.c_int(), ct.c_uint(), ct.c_int()
+    check(driver.cuDeviceGetCount(ct.byref(count)))
+    devices = []
+    for device in range(count.value):
+        check(driver.cuDevicePrimaryCtxGetState(device, ct.byref(flags), ct.byref(active)))
+        if active.value:
+            devices.append(device)
+    if len(devices) != 1:
+        raise RuntimeError("Cannot isolate the CUDA context. Set CUDA_VISIBLE_DEVICES or LGCR_CUDA_SLOTS=1")
+    ctx = ct.c_void_p()
+    check(driver.cuDevicePrimaryCtxRetain(ct.byref(ctx), devices[0]))
+    try:
+        check(driver.cuCtxPushCurrent_v2(ctx))
+        try:
+            check(driver.cuCtxSynchronize())
+        finally:
+            check(driver.cuCtxPopCurrent_v2(ct.byref(ctx)))
+    finally:
+        check(driver.cuDevicePrimaryCtxRelease_v2(devices[0]))
+
+
 def run_async_window(node, start_frame, inflight, duration, collect_profiles, drain_gpu=False):
     """Keep a fixed request window full and timestamp completion callbacks."""
     completions = queue.Queue()
@@ -559,6 +595,10 @@ def run_async_window(node, start_frame, inflight, duration, collect_profiles, dr
         submit(next_frame, node.std.GPUDownload())
         next_frame += 1
         consume(completions.get(), False)
+        # The download fences only the slot that produced the last frame.
+        if os.getenv("LGCR_CUDA_SLOTS") != "1" and any(
+                s["cuda_pipeline"] and s["gpu_async"] for s in samples):
+            drain_cuda_slots()
         deadline_ns = time.perf_counter_ns()
     elapsed_s = (deadline_ns - begin_ns) / 1e9
     return samples, next_frame, elapsed_s
@@ -699,11 +739,6 @@ def main():
         args.backend = "cuda" if args.gpu_io else "cpu"
     if args.gpu_io and args.backend == "cpu":
         parser.error("--gpu-io requires a GPU backend")
-    # The final download drains the resident compute stream. With independent
-    # CUDA slots it cannot fence the other streams. Round trips fence each frame.
-    if (args.backend == "cuda" and args.gpu_io and not args.gpu_roundtrip
-            and os.getenv("LGCR_CUDA_SLOTS") in ("2", "3")):
-        parser.error("resident CUDA timing requires one slot. Unset LGCR_CUDA_SLOTS or use --gpu-roundtrip")
     if args.source_mode == "fresh":
         if args.mode != "throughput":
             parser.error("--source-mode fresh requires throughput mode")

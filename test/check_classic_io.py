@@ -41,6 +41,10 @@ for start in range(0, 64, 8):
         assert out.props['_LGCR_gpu_io'] == 0
         if args.temporal:
             assert out.props[f'_LGCR_temporal_{args.backend}'] == 1
+        # Direct, partially pinned and staged transfers must publish the same model.
+        if args.backend == "cuda":
+            keys = ("_LGCR_bp_cuda", "_LGCR_bp_confidence", "_LGCR_bp_lanczos", "_LGCR_bp_triangle")
+            digest.update(np.asarray([out.props[k] for k in keys], dtype="<f8").tobytes())
         for p in range(3):
             digest.update(np.asarray(out[p]).tobytes())
     del futures, future, out

@@ -8,6 +8,7 @@ import vapoursynth as vs
 from evaluation.algo7_study import mixed
 from evaluation.common import SITING, downsample_plane
 from evaluation.run import PRESETS, CORE, make_420_clip
+from gpu_temporal import source
 
 CORE.std.LoadPlugin(os.environ["LGCR_PLUGIN"])
 CORE.num_threads = 4
@@ -67,6 +68,34 @@ cuda = render(sequence, opts)
 pending = [cuda.get_frame_async(i) for i in range(len(clips))]
 for i, f in enumerate(pending):
     compare(cpu.get_frame(i), f.result())
+
+
+def check_workspace_reuse():
+    # P16 at this width has aligned luma and padded 4:2:0 chroma on R81.
+    # Fix siting so switching plans cannot serialize the adaptive readbacks.
+    clip = source(16, 1056, 514, 8, (1, 0), correlated=True).std.SetFrameProps(_ChromaLocation=0)
+    keys = ("_LGCR_bp_cuda", "_LGCR_bp_confidence", "_LGCR_bp_lanczos", "_LGCR_bp_triangle")
+    for algo in (7, 8):
+        with patch.dict(os.environ, LGCR_CUDA_SLOTS="1"):
+            serial = CORE.lgcr.Recon(clip, algo=algo, backend="cuda")
+            expected = [serial.get_frame(n) for n in range(len(clip))]
+        assert len({tuple(f.props[k] for k in keys) for f in expected}) > 1
+        actual = render(clip.std.Loop(times=2), dict(algo=algo))
+        order = (5, 13, 2, 11, 8, 1, 15, 3, 7, 12, 0, 14, 6, 9, 4, 10)
+        pending = [(i, actual.get_frame_async(i)) for i in order]
+        for i, future in reversed(pending):
+            n = i % len(clip)
+            ref, out = expected[n], future.result(timeout=60)
+            assert out.props["SequenceIndex"] == n
+            compare(ref, out)
+            for k in keys:
+                assert ref.props[k] == out.props[k], (algo, i, k)
+            for p in (1, 2):
+                assert np.array_equal(ref[p], out[p]), (algo, i, p)
+
+
+if not hidden:
+    check_workspace_reuse()
 
 if not resident:
     # Host TRecon uses CUDA for both passes, with a CPU fallback if hidden.

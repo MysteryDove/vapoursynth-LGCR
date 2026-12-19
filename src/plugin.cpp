@@ -17,7 +17,7 @@
 #define LGCR_VERSION_MAJOR 2
 #endif
 #ifndef LGCR_VERSION_MINOR
-#define LGCR_VERSION_MINOR 1
+#define LGCR_VERSION_MINOR 2
 #endif
 
 using namespace lgcr;

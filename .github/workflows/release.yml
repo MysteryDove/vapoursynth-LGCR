@@ -4,9 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "New release tag (for example, v1.8.0)"
+        description: "New release tag (for example, v2.2.0)"
         required: true
         type: string
+      draft:
+        description: "Save as a draft and defer tag creation until publication"
+        required: true
+        default: true
+        type: boolean
       prerelease:
         description: "Mark the GitHub Release as a pre-release"
         required: true
@@ -34,7 +39,7 @@ jobs:
         run: |
           set -eu
           if [[ ! "$TAG" =~ ^v([0-9]{1,5})\.([0-9]{1,5})\.[0-9]+$ ]]; then
-            echo "tag must match vMAJOR.MINOR.PATCH (for example, v1.8.0)" >&2
+            echo "tag must match vMAJOR.MINOR.PATCH (for example, v2.2.0)" >&2
             exit 1
           fi
           # VS_MAKE_VERSION packs two fields into a signed int. Negative
@@ -70,23 +75,17 @@ jobs:
           pattern: lgcr-*
           path: dist
           merge-multiple: true
-      - name: Publish GitHub Release
+      - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
           SHA: ${{ needs.prepare.outputs.sha }}
+          DRAFT: ${{ inputs.draft }}
           PRERELEASE: ${{ inputs.prerelease }}
-          NOTES: |
-            Choose one archive for your platform. Each contains one plugin.
-
-            - Windows and Linux x86_64 include AVX2, CUDA and Vulkan.
-            - Linux aarch64 includes NEON and Vulkan.
-            - macOS arm64 includes NEON.
-
-            CPU processing needs no GPU driver. R81 supports GPU-resident input on the GPU backends.
         run: |
           set -euo pipefail
+          test -s RELEASE_NOTES.md
           archives=(
             "dist/lgcr-$TAG-linux-x86_64.tar.gz"
             "dist/lgcr-$TAG-windows-x86_64.zip"
@@ -94,9 +93,14 @@ jobs:
             "dist/lgcr-$TAG-macos-arm64.tar.gz"
           )
           for archive in "${archives[@]}"; do test -s "$archive"; done
-          # Create the ref atomically. A competing publisher claiming the tag
-          # during the build must stop this run before it uploads any packages.
-          gh api --method POST "repos/$GH_REPO/git/refs" --silent -f ref="refs/tags/$TAG" -f sha="$SHA"
-          args=("$TAG" "${archives[@]}" --verify-tag --title "LGCR $TAG" --generate-notes --notes "$NOTES")
+          args=("$TAG" "${archives[@]}" --title "LGCR $TAG" --notes-file RELEASE_NOTES.md)
+          if [ "$DRAFT" = "false" ]; then
+            # Claim the tag atomically before a direct publication.
+            gh api --method POST "repos/$GH_REPO/git/refs" --silent -f ref="refs/tags/$TAG" -f sha="$SHA"
+            args+=(--verify-tag --generate-notes)
+          else
+            # Pin the draft to the tested commit without pushing a public tag.
+            args+=(--draft --target "$SHA")
+          fi
           if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
           gh release create "${args[@]}"

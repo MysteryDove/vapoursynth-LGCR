@@ -1,6 +1,7 @@
 #include "lgcr.h"
 #if LGCR_ENABLE_CUDA
 #include "cuda_v4.h"
+#include "gpu_copy.h"
 #include "gpu_plan.h"
 #include "cuda_classic.h"
 #include "cuda_storage.h"
@@ -18,6 +19,8 @@ namespace {
 struct Slot {
     int device = -1;
     float *estimate = nullptr;
+    unsigned char *download = nullptr;
+    bool triedPinning = false;
     cudaStream_t stream = nullptr;
 #ifdef LGCR_GPU_IO
     Reservation reservation;
@@ -35,8 +38,23 @@ struct Slot {
 #endif
             cudaStreamDestroy(stream);
             if (estimate) cudaFreeHost(estimate);
+            if (download) cudaFreeHost(download);
         }
     }
+    // Each filter has fixed geometry. Pin at most one 4K float UV pair
+    // per slot, and keep the pageable path if the driver declines.
+    unsigned char *downloadBuffer(size_t bytes) {
+        constexpr size_t maxPinnedBytes = 64u << 20;
+        if (!triedPinning && bytes <= maxPinnedBytes) {
+            triedPinning = true;
+            if (cudaMallocHost(reinterpret_cast<void **>(&download), bytes) != cudaSuccess) {
+                download = nullptr;
+                cudaGetLastError();
+            }
+        }
+        return download;
+    }
+
     bool prepare(const LGCRData &d, int w, int h) {
         int current;
         if (cudaGetDevice(&current) != cudaSuccess) return false;
@@ -101,9 +119,8 @@ struct Slot {
 }
 struct CudaV4 {
     ClassicIO classic;
-    // By default, resident frames use one slot. Host frames use up to three
-    // slots to overlap transfers with computation. Setting LGCR_CUDA_SLOTS
-    // gives each selected slot its own compute workspace.
+    // Host frames overlap transfers on three slots. Resident slots each
+    // own a complete workspace, so grow that pool only on demand.
     Slot slots[3];
 
     // In the default host pipeline, each slot owns its I/O buffers. Under
@@ -142,26 +159,82 @@ struct CudaV4 {
         if (!n || n[0] < '1' || n[0] > '3' || n[1]) return 0u;
         return (1u << (n[0] - '0')) - 1;
     }();
-    unsigned freeSlots = 7;
+    unsigned freeSlots;
+    explicit CudaV4(bool resident) : freeSlots(configured ? configured : (resident ? 1u : 7u)) {}
+
     struct Lease {
         CudaV4 &pool;
         unsigned index;
-        Lease(CudaV4 &p, bool resident) : pool(p), index(0) {
+        explicit Lease(CudaV4 &p) : pool(p) { acquire(); }
+        Lease(const Lease &) = delete;
+        ~Lease() { release(); }
+        void acquire() {
             std::unique_lock lock(pool.mutex);
-            const unsigned eligible = pool.configured ? pool.configured : (resident ? 1u : 7u);
-            pool.available.wait(lock, [&] { return (pool.freeSlots & eligible) != 0; });
+            pool.available.wait(lock, [&] { return pool.freeSlots != 0; });
+            index = 0;
             while (!(pool.freeSlots & (1u << index)))
                 ++index;
             pool.freeSlots &= ~(1u << index);
         }
-        Lease(const Lease &) = delete;
-        ~Lease() {
+        void release() {
+            if (index == 3) return;
             {
                 std::lock_guard lock(pool.mutex);
                 pool.freeSlots |= 1u << index;
+                index = 3;
             }
             pool.available.notify_one();
         }
+#ifdef LGCR_GPU_IO
+        // A second 4K workspace costs about 384 MiB. Check only at its
+        // first use, after the primary workspace is already accounted for.
+        static bool fits(const VSAPI *api, VSCore *core, size_t scratch) {
+            if (scratch > (size_t{512} << 20)) return false;
+            // Respect the host's cache limit even on a mostly empty device.
+            VSVulkanCoreInfo info{};
+            char error[256]{};
+            const auto *vk = api->getVulkanAPI();
+            if (!vk || vk->getVulkanCoreInfo(core, &info, error, sizeof(error))) return false;
+            if (info.limit - info.allocated < 2 * int64_t(scratch)) return false;
+            size_t freeBytes, totalBytes;
+            if (cudaMemGetInfo(&freeBytes, &totalBytes) != cudaSuccess) {
+                // Do not carry a failed optional probe into the next launch.
+                cudaGetLastError();
+                return false;
+            }
+            return scratch <= freeBytes / 8;
+        }
+        Slot *prepareResident(const LGCRData &d, const VSAPI *api, VSCore *core, size_t scratch,
+                              bool adaptive) {
+            for (;;) {
+                Slot &slot = pool.slots[index];
+                const bool first = !slot.samples.p && !pool.configured;
+                const bool optional = first && index == 1;
+                if (!optional || fits(api, core, scratch)) {
+                    const size_t total = std::max(scratch, slot.samples.bytes) + slot.plan.bytes;
+                    const bool ready = slot.reservation.attach(api, core, total) &&
+                                       slot.prepare(d, d.outW / 2, d.outH / 2) &&
+                                       slot.samples.reserve(scratch);
+                    slot.reservation.resize(slot.samples.bytes + slot.plan.bytes);
+                    if (ready) {
+                        if (first && index == 0 && adaptive && !d.trad && gpuAsyncEnabled() &&
+                            slot.reservation.exportSemaphores) {
+                            std::lock_guard lock(pool.mutex);
+                            pool.freeSlots |= 2u;
+                            pool.available.notify_one();
+                        }
+                        return &slot;
+                    }
+                    if (!optional) return nullptr;
+                    const auto error = cudaGetLastError();
+                    if (error != cudaSuccess && error != cudaErrorMemoryAllocation) return nullptr;
+                }
+                // Retire the optional slot by never returning its bit. No
+                // frame was submitted, so this request can use the primary.
+                acquire();
+            }
+        }
+#endif
     };
 };
 const char *setupCudaV4(LGCRData &d) {
@@ -169,7 +242,7 @@ const char *setupCudaV4(LGCRData &d) {
     if (n > INT32_MAX / (v4Planes + frontPlanes))
         return "LGCR: frame exceeds the CUDA workspace indexing limit";
     if (const char *error = checkCudaV4(d.outH, d.sparse)) return error;
-    d.cudaV4 = std::make_shared<CudaV4>();
+    d.cudaV4 = std::make_shared<CudaV4>(d.resident);
     return nullptr;
 }
 
@@ -183,23 +256,20 @@ bool reconstructCuda(const LGCRData &d, const VSFrame *src, VSFrame *dst, const 
     // TRecon registers its uploads on cache misses and its output at fusion.
     const unsigned pinned = d.resident || packed444 ? 0 : d.cudaV4->classic.prepare(core, api, src, dst);
     const bool pipeline = !d.resident && !d.cudaV4->configured;
-    CudaV4::Lease lease(*d.cudaV4, d.resident);
+    CudaV4::Lease lease(*d.cudaV4);
     auto *slot = &d.cudaV4->slots[lease.index];
     const bool adaptive = d.bp > 0 && d.bpKernel == BPKernel::Adaptive;
     const size_t planes = v4Planes + (d.resident && adaptive ? frontPlanes : 0);
     const size_t scratch = planes * n * sizeof(float) + (adaptive ? (d.resident ? 2 : 1) * statsBytes : 0);
+    const size_t stagingBytes = packed444 ? 0 : 8 * n * unit;
 #ifdef LGCR_GPU_IO
     if (d.resident) {
-        const size_t total = std::max(scratch, slot->samples.bytes) + slot->plan.bytes;
-        if (!slot->reservation.attach(api, core, total)) return false;
-    }
+        slot = lease.prepareResident(d, api, core, scratch, adaptive);
+        if (!slot) return false;
+    } else
 #endif
-    const size_t stagingBytes = packed444 ? 0 : 8 * n * unit;
-    const bool ready = slot->prepare(d, w, h) && slot->samples.reserve(pipeline ? stagingBytes : scratch);
-#ifdef LGCR_GPU_IO
-    if (d.resident) slot->reservation.resize(slot->samples.bytes + slot->plan.bytes);
-#endif
-    if (!ready) return false;
+    if (!slot->prepare(d, w, h) || !slot->samples.reserve(pipeline ? stagingBytes : scratch))
+        return false;
     V4Job j = slot->cached;
     auto &b = j.bp;
     b.margin = float(d.arMargin);
@@ -256,6 +326,13 @@ bool reconstructCuda(const LGCRData &d, const VSFrame *src, VSFrame *dst, const 
     // TRecon keeps native Y in the first plane of its device cache. Once
     // unpack finishes, its two small inputs can be replaced by 4:4:4 U/V.
     auto *staging = packed444 ? packed444 : (pipeline ? data : data + 17 * n * sizeof(float));
+    // Classic registers reusable VS pages directly. Leave it on that path
+    // even during the first use, when registration is still deferred.
+    auto *download = pipeline && !packed444 && !d.cudaV4->classic.available(core, api)
+                         ? slot->downloadBuffer(stagingBytes) : nullptr;
+#ifdef LGCR_GPU_IO
+    std::unique_lock<std::mutex> readback;
+#endif
     auto enqueue = [&]() {
 #ifdef LGCR_GPU_IO
         if (d.resident) {
@@ -270,7 +347,8 @@ bool reconstructCuda(const LGCRData &d, const VSFrame *src, VSFrame *dst, const 
                 j.dst[k].pitch = api->getStride(dst, k);
                 if (!cache.map(slot->reservation, dst, k, j.dst[k], j.dst[k].pitch * 2 * h)) return false;
             }
-            if (!slot->timeline.begin(vk, core, slot->reservation.exportSemaphores, stream, src, j))
+            if (!slot->timeline.begin(vk, core, slot->reservation.exportSemaphores, stream, src, j,
+                                      readback))
                 return false;
         } else
 #endif
@@ -299,6 +377,11 @@ bool reconstructCuda(const LGCRData &d, const VSFrame *src, VSFrame *dst, const 
         } else if (!launchV4(stream, j, reinterpret_cast<float *>(slot->samples.p))) {
             return false;
         }
+        // The host pipeline packs U and V contiguously. Stage only this
+        // larger transfer to avoid an extra CPU copy of all input planes.
+        if (download)
+            return cudaMemcpyAsync(download, j.dst[1].data, stagingBytes, cudaMemcpyDeviceToHost, stream) ==
+                   cudaSuccess;
         if (!d.resident && !packed444)
             for (int k = 1; k <= 2; ++k)
                 if (cudaMemcpy2DAsync(api->getWritePtr(dst, k), api->getStride(dst, k), j.dst[k].data,
@@ -310,7 +393,7 @@ bool reconstructCuda(const LGCRData &d, const VSFrame *src, VSFrame *dst, const 
     bool ok = enqueue();
 #ifdef LGCR_GPU_IO
     if (ok && (j.readSemaphore || j.modelEvent)) {
-        async = slot->timeline.publish(stream, src, dst, j);
+        async = slot->timeline.publish(stream, src, dst, j, lease);
         ok = async;
     }
 #endif
@@ -318,6 +401,12 @@ bool reconstructCuda(const LGCRData &d, const VSFrame *src, VSFrame *dst, const 
     if (!async) {
         if (j.frontStream) cudaStreamSynchronize(static_cast<cudaStream_t>(j.frontStream));
         if (cudaStreamSynchronize(stream) != cudaSuccess || !ok) return false;
+    }
+    if (download) {
+        const size_t pitch = unit * 2 * w;
+        for (int k = 1; k <= 2; ++k)
+            copyRows(api->getWritePtr(dst, k), api->getStride(dst, k), download + (k - 1) * 4 * n * unit,
+                     pitch, pitch, 2 * h);
     }
     if (adaptive) model = {j.modelOut[0], j.modelOut[1], j.modelOut[2]};
     return true;

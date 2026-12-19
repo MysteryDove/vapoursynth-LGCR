@@ -31,6 +31,8 @@ class ClassicIO {
     FrameMemory<CudaPages> pages;
 
   public:
+    bool available(VSCore *core, const VSAPI *api) { return pages.available(core, api); }
+
     // A temporal window may upload several frames or none, but downloads
     // exactly once. Accumulate the mask until that final call.
     unsigned prepare(VSCore *core, const VSAPI *api, const VSFrame *src, VSFrame *dst,

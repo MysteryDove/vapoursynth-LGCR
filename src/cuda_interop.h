@@ -5,11 +5,12 @@
 #include "gpu_io.h"
 
 #include <array>
+#include <mutex>
 
 namespace lgcr {
 
-// One timeline per serial submission stream. Its owner protects begin
-// through publish, including the host estimate for adaptive spatial jobs.
+// One timeline per serial submission stream. The submission lease protects
+// the timeline counter. Each estimate stays locked until its CPU reader exits.
 class FrameTimeline {
     static constexpr int maxFrames = 1 + maxTemporalRefs;
     const VSVULKANAPI *vk = nullptr;
@@ -17,7 +18,8 @@ class FrameTimeline {
     cudaExternalSemaphore_t signal = nullptr;
     uint64_t value = 0;
     float *estimate = nullptr;
-    cudaEvent_t ready = nullptr, consumed[2]{};
+    cudaEvent_t ready[2]{}, consumed[2]{};
+    std::mutex reader[2];
     unsigned nextBank = 0;
     cudaStream_t front = nullptr;
     struct Input {
@@ -53,8 +55,9 @@ class FrameTimeline {
         timeline = vk->createGPUTimeline(core, error, sizeof(error));
         if (!timeline) return;
         if (adaptive) {
-            if (cudaMallocHost(reinterpret_cast<void **>(&estimate), 3 * sizeof(float)) != cudaSuccess ||
-                cudaEventCreateWithFlags(&ready, cudaEventDisableTiming) != cudaSuccess) {
+            if (cudaMallocHost(reinterpret_cast<void **>(&estimate), 6 * sizeof(float)) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ready[0], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ready[1], cudaEventDisableTiming) != cudaSuccess) {
                 cudaGetLastError();
                 return;
             }
@@ -154,21 +157,23 @@ class FrameTimeline {
         if (front) cudaStreamDestroy(front);
         for (auto event : consumed)
             if (event) cudaEventDestroy(event);
-        if (ready) cudaEventDestroy(ready);
+        for (auto event : ready)
+            if (event) cudaEventDestroy(event);
         if (estimate) cudaFreeHost(estimate);
     }
 
     bool begin(const VSVULKANAPI *api, VSCore *core, bool canExport, cudaStream_t stream, const VSFrame *src,
-               V4Job &job) {
+               V4Job &job, std::unique_lock<std::mutex> &readback) {
         if (!vk) initialize(api, core, job.adaptive, canExport);
         bool async;
         if (!waitInputs(core, stream, &src, 1, async, &job)) return false;
         if (!async) return true;
         if (job.adaptive) {
-            // Waiting for the estimate also covers unpack.
-            // No separate read signal or input publication is needed.
-            job.modelOut = estimate;
-            job.modelEvent = ready;
+            // GPU bank reuse alone cannot protect the event or pinned bytes
+            // if a worker is descheduled before copying its frame properties.
+            readback = std::unique_lock<std::mutex>(reader[job.inputBank]);
+            job.modelOut = estimate + 3 * job.inputBank;
+            job.modelEvent = ready[job.inputBank];
         } else {
             job.readSemaphore = signal;
             job.readValue = ++value;
@@ -176,13 +181,19 @@ class FrameTimeline {
         return true;
     }
 
-    bool publish(cudaStream_t stream, const VSFrame *src, VSFrame *dst, const V4Job &job) {
+    template<class Lease>
+    bool publish(cudaStream_t stream, const VSFrame *src, VSFrame *dst, const V4Job &job, Lease &lease) {
         if (!enqueueSignal(stream)) return false;
-        // The estimate may overlap reconstruction. Only frame properties
-        // need to be ready on the CPU when returning the output to the core.
-        if (job.adaptive && cudaEventSynchronize(ready) != cudaSuccess) return false;
+        const uint64_t completion = value;
+        if (job.adaptive) {
+            // Let the next frame submit while this worker waits for its own
+            // properties. The source stays alive through unpack and estimation.
+            lease.release();
+            if (cudaEventSynchronize(static_cast<cudaEvent_t>(job.modelEvent)) != cudaSuccess)
+                return false;
+        }
         if (job.readSemaphore) publishPlanes(src, job.readValue);
-        publishPlanes(dst, value, 1); // Y retains its own producer.
+        publishPlanes(dst, completion, 1); // Y retains its own producer.
         return true;
     }
 
