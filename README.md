@@ -1,13 +1,7 @@
 # LGCR
 
-LGCR is a VapourSynth 4 plugin for luma-guided chroma reconstruction. It
-provides same-size chroma upsampling, combined resize and reconstruction,
-optional temporal reconstruction, and edge-aware sharpening for planar YUV
-clips and it works well with chroma-aliasing and chroma-bleeding in animation.
-
-This repository is the source distribution. Release assets are pre-built for
-Linux x86-64 and Windows x86-64; choose the asset matching the host CPU and
-keep VapourSynth's `_ChromaLocation` frame property when possible.
+LGCR uses luma edges to reduce color bleed and jagged edges when converting
+subsampled video to **YUV 4:4:4** in VapourSynth 4.
 
 ## Visual Example
 
@@ -16,527 +10,197 @@ The comparison below shows the same crop from left to right: **Original**,
 
 ![LGCR comparison: Original | Plain | LGCR](compare_coat.png)
 
-## Requirements
+**Hand detail (6×)**
 
-- VapourSynth R55 or newer with API v4 headers
-- A C++17 compiler with `std::cyl_bessel_j` support
-- GNU Make
-- AVX2 and FMA for the default build
+![Hand at 6× magnification with original RGB, default Algo 7, Algo 8 and the amplified difference between the original and Algo 8](compare_default.png)
 
-The scalar build does not require AVX2 or FMA.
-Tests and evaluation additionally require Python 3, NumPy, and Pillow in the
-VapourSynth Python environment.
+**The second panel uses the defaults.** For the purple and green fringes on the lowest finger,
+try `core.lgcr.Recon(src, algo=8)` on same-size 4:2:0. Check painted lines for fading or flicker.
 
-CUDA is optional. The first CUDA-enabled release provides the device-buffer,
-stream, stage-dispatch, timing, and CPU-fallback framework; compute kernels are
-being connected stage by stage, so the VapourSynth filter still selects the CPU
-backend by default.
+Both calls use the same bilinearly downsampled BT.709 4:2:0 P16 input.
+Diff shows `16 × |original RGB − Algo 8|` per channel.
 
-## Build
+## Quick start
 
-The Makefile defaults to the header path under `~/vapoursynth`. Override
-`VSINCLUDE` when the headers are elsewhere:
+[Download a build](https://github.com/MysteryDove/vapoursynth-LGCR/releases)
+or [build from source](#build). Put `liblgcr.so` (Linux) or `lgcr.dll` (Windows)
+in your VapourSynth autoload directory, or load it with `core.std.LoadPlugin`.
 
-```sh
-make VSINCLUDE=/path/to/vapoursynth/include
+```python
+from vapoursynth import core
+
+src = core.ffms2.Source("input.mkv")  # Replace with your source filter
+out = core.lgcr.Recon(src)            # Algo 7 + Spline36
+out.set_output()
 ```
 
-This creates `liblgcr.so`. To build the scalar reference plugin as well:
+`Recon` accepts fixed-size planar YUV 4:2:0, 4:2:2 or 4:4:4 (8–16 bit integer or 32-bit float).
+It preserves bit depth, e.g. `YUV420P16` → `YUV444P16`. Luma stays unchanged unless you resize.
+To keep the previous guided Lanczos3 default, use `core.lgcr.Recon(src, algo=2)`.
 
-```sh
-make liblgcr_scalar.so VSINCLUDE=/path/to/vapoursynth/include
-```
+## Recon parameters
 
-To compile the optional CUDA framework against a CUDA toolkit:
+| Parameter | Default | What it does |
+|---|---|---|
+| `algo` | `7` | `7` refines aligned edges. `8` adds fringe suppression. `6` transfers detail faster on CPU. `2` uses guided interpolation. `4` is deprecated. |
+| `strength` | `0.8` | Luma guidance (0–1). Lower it if texture leaks into color. Zero disables guidance. |
+| `bp` | `1` with defaults | Back-projection strength (0–1) for same-size 4:2:0. Lower it if soft edges flatten or artifacts stand out. |
+| `kernel` | `"spline36"` on 7/8 | Base resize filter. Try `"spline16"` on compressed video. |
+| `width`, `height` | Input size | Resize luma and chroma together, e.g. `width=3840, height=2160`. |
+| `loc` | Frame metadata | Fix shifted color with `"left"` or `"center"`. Keep `_ChromaLocation` for top or bottom siting. |
+| `bm` | `False` | Denoise chroma using similar patches. See the edge mask below to protect detail. |
+| `backend` | `"cpu"` | Use `"cuda"` on a CUDA build for same-size 4:2:0 with Algo 7/8, Spline36 and positive strength. |
 
-```sh
-make LGCR_ENABLE_CUDA=1 CUDA_ROOT=/usr/local/cuda
-make cuda-framework-check CUDA_ROOT=/usr/local/cuda
-```
+<details>
+<summary>Protect edges when using BM</summary>
 
-With `LGCR_ENABLE_CUDA=0` (the default), no CUDA headers, runtime, or device are
-required. CUDA availability does not change the public VapourSynth API.
-
-To run the test suite, set `PYTHON` if VapourSynth is not installed in the
-default local environment:
-
-```sh
-make check PYTHON=/path/to/vapoursynth/bin/python3
-```
-
-For a quick repeatable public-boundary performance baseline, run:
-
-```sh
-make benchmark PYTHON=/path/to/vapoursynth/bin/python3
-```
-
-The benchmark emits JSONL records per frame and per-case summaries. Records
-include wall time, internal stage times, checksums, process memory, stage pixel
-and tap counts, sparse-mask hit rate, and optional AVX2/scalar maximum error.
-Every measured request uses a distinct frame number to avoid frame-cache hits.
-
-The full 1080p/4K, 420/422/444, kernel, algorithm, sparse, and gate matrix is:
-
-```sh
-make benchmark BENCHMARK_ARGS="--preset full --iterations 3 --output baseline.jsonl"
-```
-
-Compare a later run with `--baseline baseline.jsonl`; summary records include
-the resulting speedup. The checked-in pre-framework smoke reference can be
-used on the original Ryzen 9 5950X host with:
-
-```sh
-make benchmark BENCHMARK_ARGS="--preset smoke --iterations 5 --baseline test/baselines/lgcr-smoke-pre-framework.jsonl --output current.jsonl"
-```
-
-Performance baselines are host- and toolchain-specific; use the checked-in
-file as an informational reference or generate a fresh local baseline before
-tuning. Add `--compare-scalar` after building `liblgcr_scalar.so` to record
-backend error.
-
-## Load The Plugin
-
-Load the shared library explicitly in a VapourSynth script:
+Leave BM off for clean sources. On noisy clips, denoise flat areas and restore
+edges from the result without BM. This runs Recon twice at the source size.
 
 ```python
 import vapoursynth as vs
 
-core = vs.core
-core.std.LoadPlugin("/absolute/path/to/liblgcr.so")
+plain = core.lgcr.Recon(src)
+denoised = core.lgcr.Recon(src, bm=True)
+y = core.std.ShufflePlanes(src, 0, vs.GRAY)
+edges = y.std.Sobel(scale=2).std.Maximum()
+out = core.std.MaskedMerge(denoised, plain, edges, planes=[1, 2], first_plane=True)
 ```
 
-Alternatively, install `liblgcr.so` in a VapourSynth autoload directory. The
-functions are then available as `core.lgcr.Recon`, `core.lgcr.Downsample`,
-`core.lgcr.TRecon`, and `core.lgcr.Sharpen`.
+Raise `scale` to protect fainter edges or remove `Maximum()` for a narrower mask.
+This luma mask can miss lines that change only in color. Swap `denoised` and
+`plain` to apply BM only at edges.
 
-## Function Reference
+</details>
 
-### `lgcr.Recon`
+<details>
+<summary>Resizing and edge protection</summary>
 
-```python
-lgcr.Recon(
-    clip,
-    width=None,
-    height=None,
-    kernel="lanczos",
-    taps=3,
-    algo=2,
-    b=0.0,
-    c=0.6,
-    strength=0.8,
-    sigma=0.01,
-    sratio=0.15,
-    sdb=3.0,
-    stretch=1.0,
-    gsigma=2.5,
-    rescue=1.0,
-    ridge=1,
-    cedge=0,
-    ar=0.0,
-    reg=0.005,
-    loc=None,
-    sparse=1,
-    bp=0.0,
-    ms=1.0,
-    qgate=1.0,
-    bm=False,
-)
-```
+Other kernels are `"bilinear"`, `"bicubic"`, `"jinc"` and `"lanczos"` (default
+for Algo 2/4/6). Both `loc` overrides center chroma vertically. Missing metadata defaults to `"left"`.
 
-`Recon` accepts constant-size planar YUV 4:2:0, 4:2:2, or 4:4:4 input in
-8-16-bit integer or 32-bit float format. It returns planar YUV 4:4:4 with the
-same sample type and bit depth.
-
-#### Same-Size 4:2:0 To 4:4:4
-
-```python
-src = core.ffms2.Source("input.mkv")
-out = core.lgcr.Recon(src)
-out.set_output()
-```
-
-The default is `algo=2` with a three-lobe Lanczos base kernel.
-
-#### Resize And Reconstruct
-
-```python
-out = core.lgcr.Recon(
-    src,
-    width=3840,
-    height=2160,
-    kernel="jinc",
-    taps=3,
-    algo=2,
-)
-```
-
-Both luma and chroma are resized. The output remains YUV 4:4:4.
-
-#### Select A Reconstruction Mode
-
-```python
-guided = core.lgcr.Recon(src, algo=2)
-selector = core.lgcr.Recon(src, algo=4)
-detail_transfer = core.lgcr.Recon(src, algo=6, kernel="lanczos", taps=4)
-radial_detail_transfer = core.lgcr.Recon(src, algo=6, kernel="jinc", taps=3)
-plain = core.lgcr.Recon(src, strength=0.0)
-```
-
-- `algo=2` is the default guided reconstruction mode.
-- `algo=4` selects among guided, local-regression, and plain candidates.
-- `algo=6` applies constrained luma-detail transfer to the base reconstruction.
-- `strength=0.0` disables guidance and is useful for A/B comparisons.
-
-#### Optional Collaborative Block Refinement
-
-```python
-block_refined = core.lgcr.Recon(src, bm=True)
-```
-
-`bm=True` enables an experimental BM3D-inspired basic stage after chroma
-reconstruction. It groups similar 8x8 patches on an 8-pixel anchor grid using
-luma and the reconstructed U/V planes, applies separable 3D Haar hard
-thresholding, and aggregates the filtered patches. The stage runs before
-same-size 4:2:0 back-projection, so `bp` can still enforce source-sample
-consistency.
-
-For noisy sources, prefer a dedicated spatial or temporal denoiser before
-LGCR when one is already available in the processing chain. This cleans both
-the luma guide and the source chroma; leave `bm=False` unless visible chroma
-noise remains. When upstream denoising is unavailable, `bm=True` provides a
-self-contained alternative for residual chroma noise:
-
-```python
-# Preferred when a dedicated denoiser is already part of the script.
-denoised = your_denoiser(src)
-reconstructed = core.lgcr.Recon(denoised)  # bm=False by default
-
-# Self-contained alternative when no upstream denoiser is available.
-reconstructed_with_bm = core.lgcr.Recon(src, bm=True)
-```
-
-The built-in BM stage filters only the reconstructed U/V planes. It does not
-denoise luma, repair compression artifacts before luma guidance, or replace a
-dedicated temporal denoiser. Avoid stacking it automatically after strong
-upstream denoising: the remaining gain may be small, while unmatched soft
-chroma detail can be softened. The paired synthetic study found the clearest
-benefit on noisy input; see the BM refinement results linked below.
-
-#### Chroma Siting
-
-When `loc` is omitted, `Recon` reads the frame's `_ChromaLocation` property.
-Preserve this property from the source whenever possible because it can encode
-both horizontal and vertical siting. If neither metadata nor `loc` is present,
-the fallback is horizontally left-sited and vertically centered chroma.
-
-For sources without metadata, `loc` can override horizontally left-sited or
-center-sited chroma:
-
-```python
-left = core.lgcr.Recon(src, loc="left")
-center = core.lgcr.Recon(src, loc="center")
-```
-
-The explicit `loc` override represents vertically centered chroma. For top- or
-bottom-sited material, set the correct `_ChromaLocation` frame property and
-leave `loc` unset.
-
-#### Recon Parameters
-
-| Parameter | Default | Accepted values / purpose |
-|---|---:|---|
-| `width`, `height` | input size | Positive output dimensions |
-| `kernel` | `"lanczos"` | `"bilinear"`, `"bicubic"`, `"lanczos"`, `"spline16"`, `"spline36"`, or `"jinc"` |
-| `taps` | `3` | Lanczos/Jinc support, `1..64` |
-| `b`, `c` | `0.0`, `0.6` | Bicubic parameters |
-| `algo` | `2` | `2`, `4`, or `6` |
-| `strength` | `0.8` | Guidance strength, `0..1`; `0` selects plain reconstruction |
-| `loc` | frame property | `"left"` or `"center"` horizontal siting override |
-| `sparse` | `1` | Skip guided work away from detected luma structure |
-| `ar` | `0.0` | Local chroma-hull margin; a negative value disables clamping |
-| `sigma` | `0.01` | Positive luma-similarity floor |
-| `sratio` | `0.15` | Positive adaptive-similarity ratio |
-| `sdb` | `3.0` | Positive ramp-similarity multiplier |
-| `stretch` | `1.0` | Non-negative along-edge support stretch |
-| `gsigma` | `2.5` | Positive guided-support width |
-| `rescue` | `1.0` | Phase-rescue scale, `0..1` |
-| `ridge` | `1` | Thin-line protection toggle |
-| `ms` | `1.0` | Mutual-structure gate strength, `0..1` |
-| `qgate` | `1.0` | Algo 6 affine-confidence gate strength, `0..1` |
-| `reg` | `0.005` | Positive regularization for algos 4 and 6 |
-| `cedge` | `0` | Experimental chroma-transition gate toggle |
-| `bp` | `0.0` | Same-size 4:2:0 back-projection gain, `0..1` |
-| `bm` | `False` | Enable experimental BM3D-style collaborative chroma refinement |
-
-### `lgcr.Downsample`
-
-```python
-lgcr.Downsample(
-    clip,
-    quality=0,
-    kernel="spline36",
-    strength=1.0,
-    loc="left",
-)
-```
-
-`Downsample` accepts only constant-size, even-dimension planar YUV 4:4:4 in
-8-16-bit integer or 32-bit float format. It preserves the frame width, height,
-sample type, and bit depth while returning YUV 4:2:0. The Y plane is attached
-to the output frame through VapourSynth's plane-sharing API and is bit-exact;
-only U and V are computed.
-
-This is a standalone 4:4:4 to 4:2:0 path. It does not call `Recon`, does not use
-`algo=6`, and does not allocate a full-frame float guide or tensor map. The
-plain separable result is generated through a short row ring. Guided weights
-are then evaluated directly on the output grid from local Y/U/V samples, with
-shared direction classification for both chroma planes. Flat luma, isolated
-chroma transitions, direction mismatches, and low-confidence structure fall
-back to the plain result.
-
-| `quality` | Local support | Direction/candidate tradeoff |
-|---:|---:|---|
-| `0` | up to 5x5 | Fast; isotropic, horizontal, vertical, and two diagonal classes with a hard direction choice |
-| `1` | up to 7x7 | Balanced; eight directions plus isotropic, softly blending the nearest two directions |
-| `2` | up to 9x9 | High; keeps short rings of directional/anisotropic candidates and selects them with a luma-edge-weighted fixed bilinear 2x loopback score |
-
-Quality 2 is a local approximation inspired by the Wang-style loopback idea,
-not a reproduction of a published algorithm. It stores only the candidate rows
-needed by the current score window and creates no internal thread pool.
-
-`strength=0` selects the same plain baseline in every quality mode. Values up
-to `1` continuously blend towards the gated guided result. The correction is a
-convex move from the baseline towards a positive-weight local chroma estimate,
-so it cannot increase the baseline's local-hull overshoot.
-
-The output location is explicit and is written to `_ChromaLocation` using the
-corresponding H.273 value:
-
-```python
-left = core.lgcr.Downsample(src444, loc="left")
-center = core.lgcr.Downsample(src444, loc="center")
-top_left = core.lgcr.Downsample(src444, loc="topleft")
-top = core.lgcr.Downsample(src444, loc="top")
-bottom_left = core.lgcr.Downsample(src444, loc="bottomleft")
-bottom = core.lgcr.Downsample(src444, loc="bottom")
-```
-
-| Parameter | Default | Accepted values / purpose |
-|---|---:|---|
-| `quality` | `0` | `0` fast, `1` balanced, or `2` high |
-| `kernel` | `"spline36"` | `"spline36"`, `"lanczos3"`, or `"binomial"` plain baseline |
-| `strength` | `1.0` | Guided blend, `0..1`; `0` is the plain baseline |
-| `loc` | `"left"` | `"left"`, `"center"`, `"topleft"`, `"top"`, `"bottomleft"`, or `"bottom"` |
-
-Spline36 and Lanczos3 use the shared polyphase weight generator. `binomial`
-uses fixed normalized phases: a five-tap `[1, 4, 6, 4, 1] / 16` filter at
-integer sample positions and a four-tap `[1, 3, 3, 1] / 8` filter at
-half-integer positions.
-
-### `lgcr.Sharpen`
-
-```python
-lgcr.Sharpen(
-    clip,
-    alpha=0.3,
-    sigma=0.01,
-    sratio=0.15,
-    gspatial=1.2,
-    ar=0.0,
-)
-```
-
-`Sharpen` accepts planar YUV input and preserves its dimensions, subsampling,
-sample type, and bit depth.
-
-```python
-reconstructed = core.lgcr.Recon(src)
-out = core.lgcr.Sharpen(reconstructed, alpha=0.3)
-```
-
-It can also be used directly on subsampled YUV:
-
-```python
-out = core.lgcr.Sharpen(src, alpha=0.4, ar=0.0)
-```
-
-#### Sharpen Parameters
-
-| Parameter | Default | Accepted values / purpose |
-|---|---:|---|
-| `alpha` | `0.3` | Sharpening amount |
-| `sigma` | `0.01` | Positive similarity floor |
-| `sratio` | `0.15` | Positive adaptive-similarity ratio |
-| `gspatial` | `1.2` | Positive spatial support width |
-| `ar` | `0.0` | Local sample-hull margin; a negative value disables clamping |
-
-### `lgcr.TRecon`
-
-```python
-lgcr.TRecon(
-    clip,
-    strength=0.8,
-    sigma=0.01,
-    sratio=0.15,
-    sdb=3.0,
-    gsigma=2.5,
-    stretch=1.0,
-    ar=0.0,
-    ridge=1,
-    sparse=0,
-    ms=1.0,
-    trad=1,
-    tsearch=6,
-    tsad=0.02,
-    bm=False,
-)
-```
-
-`TRecon` performs same-size temporal reconstruction and returns YUV 4:4:4. It
-requires a constant frame size and frame count. The base spatial mode is fixed
-to algo 2 with Lanczos3.
-
-```python
-temporal = core.lgcr.TRecon(src, trad=1)
-temporal_wide = core.lgcr.TRecon(src, trad=2, tsearch=8)
-temporal_block_refined = core.lgcr.TRecon(src, trad=1, bm=True)
-```
-
-Use `Recon` for still images, single-frame clips, or when temporal motion
-matching is not desired.
-
-#### TRecon Parameters
-
-| Parameter | Default | Accepted values / purpose |
-|---|---:|---|
-| `trad` | `1` | Temporal radius, `0..8` frames on each side |
-| `tsearch` | `6` | Integer motion-search radius, `0..64` luma pixels |
-| `tsad` | `0.02` | Positive motion-match confidence scale |
-| `strength` | `0.8` | Guidance strength, `0..1` |
-| `sigma` | `0.01` | Positive luma-similarity floor |
-| `sratio` | `0.15` | Positive adaptive-similarity ratio |
-| `sdb` | `3.0` | Positive ramp-similarity multiplier |
-| `gsigma` | `2.5` | Positive guided-support width |
-| `stretch` | `1.0` | Non-negative along-edge support stretch |
-| `ar` | `0.0` | Local chroma-hull margin; a negative value disables clamping |
-| `ridge` | `1` | Thin-line protection toggle |
-| `sparse` | `0` | Sparse guided-work toggle |
-| `ms` | `1.0` | Mutual-structure gate strength, `0..1` |
-| `bm` | `False` | Enable post-reconstruction BM3D-style collaborative chroma refinement |
-
-## Parameter Tuning Guide
-
-Start with the defaults and change one parameter at a time. Compare against
-`strength=0` (plain reconstruction) on a short representative clip. These
-are practical directions, not quality guarantees; extreme values can trade
-ringing, softness, and false colour.
-
-### Recon
-
-| If you see / need | Try | What to expect |
+| Parameter | Default | What it does |
 |---|---|---|
-| More detail is still missing at chroma edges | `strength` up (towards `1`) | More luma guidance; can copy luma noise or create colour halos |
-| False colour or luma texture is leaking into chroma | Lower `strength`; lower `sigma`/`sratio` | Tighter luma matching and a plainer result; too low can reject useful neighbours |
-| Smooth ramps fragment or remain aliased | Raise `sdb` slightly | Broader matching on ramps; too high can smear transitions |
-| Diagonals or mixed edge types need a better choice | `algo=4` | Selects among guided, regression, and plain candidates; slower than `algo=2` |
-| You want crisp detail transfer after reconstruction | `algo=6`; adjust `qgate` | Transfers detail only when its affine fit is credible; lower `qgate` is more permissive |
-| Thin lines break or disappear | Keep `ridge=1`; raise `rescue` | Protects ridge/phase-zero structure; may retain more noise |
-| Wide chroma transitions look over-sharpened | Try `cedge=1` | Experimental transition fade; validate on the target material |
-| Edge support is too isotropic or too broad along an edge | Adjust `stretch` (0 is isotropic) and `gsigma` | Higher values extend/soften support and can reduce locality |
-| Flat areas are slow with little visible change | Keep `sparse=1` | Skips guidance away from luma structure; set `0` for debugging/A-B parity |
-| Output rings or overshoots the local chroma range | Lower `ar` towards `0` | Tightens the local hull clamp; higher values allow more overshoot and negative disables clamping |
-| Regression modes are unstable/noisy | Raise `reg` | Stronger regularization for `algo=4/6`, at the cost of detail |
-| 4:2:0 average is not preserved after same-size reconstruction | Raise `bp` from `0` towards `1` | Adds data-consistency back-projection; too high can flatten edges |
-| Chroma edges are shifted left/right | Set `loc="left"` or `loc="center"`, or fix `_ChromaLocation` | Correct siting before tuning quality parameters; `loc` only controls horizontal siting |
-| Resizing changes the character of the result | Try `kernel` and `taps` | `bilinear` is soft, `bicubic` is tunable with `b/c`, higher Lanczos/Jinc taps are sharper and slower |
-| The source contains luma and chroma noise | Denoise before `Recon`; keep `bm=False` initially | Gives LGCR a cleaner guide and lets a dedicated denoiser handle both luma and chroma |
-| Repeated flat or textured regions retain chroma noise after reconstruction | Try `bm=True` | Adds self-contained non-local chroma filtering; costs substantial CPU time and memory, and may soften unmatched detail |
+| `taps` | `3` | Lanczos or Jinc radius (1–64). Setting only `taps` selects Lanczos. |
+| `b`, `c` | `0`, `0.6` | Bicubic shape. Raise `b` for smoother edges or `c` for sharper edges. |
+| `ar` | `0` | Allowed overshoot beyond the local color range. Negative disables clamping. |
+| `sparse` | `True` | Skip guidance in flat areas to save work. |
+| `sigma` | `0.01` | Raise to ignore small brightness variations and increase BM denoising. |
+| `stretch` | `1` | Extend sampling along edges. Zero removes the directional stretch. |
+| `ms` | `1` | Reduce guidance where brightness and color edges disagree (0–1). |
+| `reg` | `0.005` | Stabilize local color predictions on Algo 4/6/7/8. Higher values transfer less detail. |
+| `qgate` | `1` | Reject unreliable detail transfer on Algo 6/7/8. Lower values admit weaker matches (0–1). |
+| `area` | On for 7/8 | Account for how much each luma pixel overlaps a chroma sample. Off uses the legacy box filter. |
+| `soft` | `True` | On 7/8, test whether blurred luma better explains the color edge. |
+| `fallback` | `True` | With `soft` on, blend toward Algo 6 when the edge is partly blurred. |
+| `texture` | `True` | On 7/8, reduce extra detail where edges point in conflicting directions. |
 
-`b` and `c` only affect `kernel="bicubic"`: increase `b` for a smoother,
-less ringing response; increase `c` for a sharper response. Keep both near
-their conventional range and check overshoot. `ms` reduces guidance when
-luma/chroma structure disagrees; lower it when textured chroma is being
-suppressed, and raise it when false structure is appearing. `sigma` is the
-absolute similarity floor, while `sratio` scales with the local luma range.
-Higher values accept larger luma differences; lower values reject them.
-With `bm=True`, `sigma` also seeds the block-match acceptance and transform
-threshold; there is intentionally no second BM-specific strength control yet.
-If an upstream denoiser already removed the visible chroma noise, compare
-against `bm=False` before retaining the additional BM pass.
+</details>
 
-### Sharpen
+<details>
+<summary>Back-projection (BP) and fringe suppression</summary>
 
-| If you see / need | Try | What to expect |
+BP corrects the output so downsampling it reproduces the input more closely.
+The `bp` limit defaults to `min(strength / 0.8, 1)` on Algo 7/8 and `0` otherwise.
+An explicit value overrides that limit. Adaptive BP can skip unreliable corrections.
+
+| Parameter | Default | What it does |
 |---|---|---|
-| Reconstructed chroma is too soft | Raise `alpha` in small steps | More edge contrast; ringing/noise also increases |
-| Sharpening catches noise or texture | Lower `alpha`; lower `sigma`/`sratio` | Tighter luma similarity reduces unrelated high-pass detail |
-| The effect is too local or too broad | Adjust `gspatial` | Larger values spread the spatial support and soften the gate |
-| Overshoot appears at colour boundaries | Lower `ar` towards `0` | Tightens the local hull clamp; negative disables clamping |
+| `bpkernel` | `"adaptive"` on 7/8, otherwise `"area"` | Source downsampling filter. Adaptive estimates a filter mix and strength per frame. |
+| `abp` | On for 7/8 | Reduce BP locally where the correction is unreliable. |
+| `bpframe` | `True` | Reduce adaptive BP on heavily compressed frames. |
+| `bpsoft` | `True` | Adjust the adaptive filter mix to protect soft edges. |
+| `bplocal` | `True` | With adaptive BP and `abp`, use local confidence to scale each correction. |
+| `bpbleed` | `True` | With adaptive BP and `abp`, limit color spread across boundaries. |
+| `fringe` | On for 8 only | Suppress opposing purple and green tints around narrow highlights. Can fade intentional two-tone lines. |
+| `fringebp` | Follows `fringe` | Stop BP from strengthening detected fringes. Use `fringe=False, fringebp=True` for this protection alone. |
 
-### TRecon
+Fringe controls require Algo 7/8, same-size 4:2:0 and positive `strength`.
+On 7/8, `bpkernel` also accepts `"lanczos"` (3 lobes), `"triangle"` or `"mix"` (equal Area and Lanczos).
+For experiments, `"auto"` estimates a mix, `"fit"` uses patch fitting alone and `"hard"` picks one filter.
 
-| If you see / need | Try | What to expect |
+</details>
+
+<details>
+<summary>Guided interpolation (Algo 2 and deprecated Algo 4)</summary>
+
+These settings have no effect on Algo 7 or 8. Try one change at a time,
+e.g. `core.lgcr.Recon(src, algo=2, sratio=0.10)` if color crosses a sharp edge.
+
+| Parameter | Default | Lower | Higher |
+|---|---|---|---|
+| `sratio` | `0.15` | `0.10` reduces bleed at sharp edges but can accentuate noise. | `0.25` tolerates more brightness variation but can blur edges. |
+| `sdb` | `3` | `1.5` follows subtle brightness changes but can make gradients look stepped. | `5` smooths gradients but can soften faint color boundaries. |
+| `gsigma` | `2.5` | `1.5` keeps edge repairs local to preserve fine detail. | `4` draws from farther away and can soften fine lines. |
+| `rescue` | `1` | `0.5` keeps more of the original color. `0` disables repair and `gsigma`. | `1` (maximum) draws more color from the same side of the edge to correct bleed. |
+
+| Switch | Default | Off | On |
+|---|---|---|---|
+| `ridge` | `True` | Follow brightness edges more closely, even on thin lines. | Reduce guidance on thin lines to keep their color from breaking up. |
+| `cedge` | `False` | Let sharp brightness edges sharpen broad color transitions. | Preserve soft color transitions, even where brightness changes abruptly. |
+
+</details>
+
+## Other filters
+
+| Call | Use |
+|---|---|
+| `core.lgcr.Downsample(out, quality=3)` | Convert even-sized 4:4:4 to 4:2:0. Reduce color halos and aliasing in fine patterns. Y stays unchanged. |
+| `core.lgcr.Sharpen(out, alpha=0.3)` | Sharpen luma and chroma at the original size and format. |
+| `core.lgcr.TRecon(src, algo=7)` | Reconstruct 4:4:4 with neighboring frames to reduce chroma noise and flicker. Try `algo=8` for purple/green fringes. |
+
+<details>
+<summary>Downsample, Sharpen and TRecon parameters</summary>
+
+| Filter | Parameter | How to tune it |
 |---|---|---|
-| Static noise remains | Raise `trad` (up to `8`) | Uses more neighbouring frames; costs memory/time |
-| Motion is missed | Raise `tsearch` (up to `64`) | Finds larger integer motion; costs time and can match the wrong block |
-| Valid temporal matches are being rejected | Raise `tsad` slightly | Makes the confidence gate more permissive; too high can ghost |
-| Motion matches are unstable or ghost | Lower `tsad`; lower `trad` | Rejects weaker matches / uses fewer frames |
-| Temporal result is too guided or too soft | Adjust `strength`, `sigma`, `sratio`, `sdb`, `gsigma`, `stretch`, `ridge`, `ar`, and `ms` as in `Recon` | TRecon uses the fixed algo-2 Lanczos3 spatial base |
-| Flat areas need temporal averaging | Keep `sparse=0` | `sparse=1` saves guided work but skips corrections away from luma structure |
-| Motion compensation is stable but residual chroma noise remains | Try `bm=True` | Applies collaborative spatial refinement after temporal reconstruction; it does not replace motion matching |
-| A single-frame or variable-length clip is used | Use `Recon` instead | TRecon requires constant dimensions and a known frame count |
+| Downsample | `quality=0` | `3` filters repeating color patterns even at constant brightness. Modes `0`–`2` use luma edges and check more directions at higher settings. |
+| | `kernel="spline36"` | Base filter. Also accepts `"lanczos3"` or `"binomial"`. |
+| | `strength=1` | In mode `3`, keep `1` to suppress repeating patterns. Try `0.5` if thin lines flicker during pans. Zero uses only the base filter. |
+| | `loc="left"` | Match the decoder. Also accepts `"center"`, `"topleft"`, `"top"`, `"bottomleft"` or `"bottom"`. |
+| Sharpen | `alpha=0.3` | Raise for stronger sharpening. Lower if noise stands out. Zero bypasses the filter. |
+| | `gspatial=1.2` | Raise for wider details or lower for finer ones. |
+| TRecon | `algo=2` | Legacy guided Lanczos3. `6`, `7` and `8` reuse Recon results and blend motion-matched colors. |
+| | `trad=1` | Frames on each side (0–8). Try `2` for noise or slow pans. Lower to limit trails and cost. Zero disables temporal processing. |
+| | `tsearch=6` | Search radius in luma pixels (0–64). Raise for faster motion. Zero compares only the same position. |
+| | `tsad=0.02` | Lower to reject uncertain matches and reduce ghosting. Raise for noisy clips. |
+| | `sparse` | Off for Algo 2, on for 6–8. Enable to skip spatial guidance in flat areas. |
 
-For a first pass, use `Recon(src)` for stills and `TRecon(src, trad=1)` for
-stable video. Tune siting and the base kernel before changing algorithmic
-gates. For noisy video, run an existing temporal denoiser before `TRecon` when
-possible; use `bm=True` as the built-in residual-chroma alternative. Always
-inspect animation line art and natural-texture shots separately.
+Sharpen also accepts `sigma`, `sratio` and `ar`. TRecon requires a known frame
+count and respects `_SceneChangePrev` and `_SceneChangeNext`. It accepts Recon's
+`strength`, `kernel`, `loc`, `sigma`, `stretch`, `ms`, `ar`, `bm`, `bp` and `bpkernel`.
+Algo 2 also accepts `sratio`, `sdb`, `gsigma` and `ridge`. On 7/8, `fringe` and
+`fringebp` work as above.
 
-## Output And Encoding
+`core.lgcr.TRecon(src, algo=7, backend="cuda")` runs reconstruction, motion search
+and blending on the GPU for same-size 4:2:0 with Spline36. Algo 8 also works.
+R81 GPU clips stay resident with adaptive or fixed BP, or `bp=0`. Upload once
+with `src.std.GPUUpload()` and call `.std.GPUDownload()` when a CPU filter needs the output.
+Classic uses frame memory automatically when available.
 
-`Recon` and `TRecon` return 4:4:4. Downsample only when required by the delivery
-format:
+</details>
 
-```python
-reconstructed = core.lgcr.Recon(src)
-delivery = core.lgcr.Downsample(
-    reconstructed,
-    quality=1,
-    kernel="spline36",
-    loc="left",
-)
-delivery.set_output()
-```
+## Build
 
-Example command-line pipeline:
+Activate your VapourSynth environment and run these commands from the project root.
 
 ```sh
-vspipe --y4m script.vpy - | ffmpeg -i - -c:v libx265 -crf 16 output.mkv
+meson setup build -Dtests=false
+meson compile -C build
 ```
 
-## Paper And Evaluation
+On Linux, add `-Dcuda=true` to `meson setup` for CUDA. For R81 GPU clips, install
+the Vulkan headers and add `-Dgpu_io=true`. Use `-Dsimd=scalar` on x86 CPUs without AVX2.
 
-- [Working paper](paper/paper.md)
-- [Publication plan and evidence ledger](paper/PLAN.md)
-- [Evaluation protocol](evaluation/protocol.md)
-- [Generated results](evaluation/results/test.md)
-- [BM refinement study protocol](evaluation/bm_study_protocol.md)
-- [BM refinement study results](evaluation/results/bm_study.md)
+## Paper and evaluation
 
-Regenerate the synthetic evaluation with the VapourSynth-enabled Python
-interpreter:
+[Paper](paper/paper.md) · [Protocol](evaluation/protocol.md) · [Results](evaluation/results/test.md) · [MIT license](LICENSE)
+
+<details>
+<summary>Reproduce the Algo 7 study (requires FFmpeg with libx264)</summary>
 
 ```sh
-make eval-results PYTHON=/path/to/vapoursynth/bin/python3
+LGCR_PLUGIN="$PWD/build/liblgcr.so" OPENBLAS_NUM_THREADS=1 python3 -m evaluation.v4_defaults --out build/p16
 ```
 
-## Releasing
-
-Maintainers can run the `release` workflow from the GitHub Actions page. Select
-the source ref, enter a new `vMAJOR.MINOR.PATCH` tag, and optionally mark it as
-a pre-release. The workflow runs the Linux checks, builds Linux and Windows
-assets, and creates the tag and GitHub Release only after both builds succeed.
-
-## License
-
-LGCR is available under the [MIT License](LICENSE).
+</details>
