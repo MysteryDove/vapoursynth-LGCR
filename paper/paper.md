@@ -810,6 +810,58 @@ Vulkan pipeline builds, covering nine AMD targets in total. The AMD tests
 used a simulated device for compilation. All throughput figures above
 were measured on the RTX 5080.
 
+### 3.13 Vulkan register pressure and throughput
+
+We repeated the Section 3.12 timing protocol after revising the Vulkan
+shaders and overlapping the BP estimator with independent spatial work.
+The previous Vulkan rows use the earlier shaders and dispatch order
+with the same host API support. The other rows use the Linux x64
+plugin containing both GPU backends. All rates are medians in frames per
+second. The six input frames are reused.
+
+| 4K P16 frame path | Backend | Recon 7 | Recon 8 | TRecon 7 | TRecon 8 |
+|---|---|---:|---:|---:|---:|
+| Classic A15 | Previous Vulkan | 571.3 | 550.3 | 424.5 | 403.8 |
+| Classic A15 | Vulkan | 641.4 | 632.5 | 529.7 | 472.5 |
+| Classic A15 | CUDA | 604.1 | 555.8 | 423.0 | 422.9 |
+| R81 resident | Previous Vulkan | 578.5 | 590.4 | 446.1 | 450.8 |
+| R81 resident | Vulkan | 753.6 | 736.6 | 548.4 | 523.0 |
+| R81 resident | CUDA | 642.8 | 611.9 | 453.1 | 430.5 |
+
+With new input planes on every frame as in Section 3.12, Classic Recon 7
+delivered 335 fps on Vulkan and 332 on CUDA over three runs. The input
+operation and host transfers limit both paths. Disabling the activity
+mask (`sparse=False`) reversed the ranking on R81. In three runs of 210
+frames after 90 warm-up frames, Vulkan Recon 7 reached 281 fps, up from
+248 with the earlier shaders. CUDA reached 291 fps.
+
+In separate R81 timestamp runs, the sum of median stage times for Recon 7
+fell from 1.409 to 1.226 ms. Reverting one change at a time increased
+that sum by 72 µs for regression, 63 µs for guide construction, 25 µs
+for BP and 23 µs for separate estimator barriers. The effects overlap.
+The BP update saved most of the BP time. The residual stayed near 137 µs.
+For Recon 8 the fringe pass fell from 67 to 53 µs. For TRecon 7 motion
+search fell from 366 to 329 µs.
+
+On this driver, disassembly of the original regression shader showed
+three local loads and three local stores in a double-precision division
+helper. The pan generated no local traffic. On a dense 1080p pattern
+of repeated highlights, the L1TEX counters recorded 5,208 local sectors per frame in
+each direction. Repeating regression 64 times raised each count to
+333,312. Repeating fringe removal or BP residual computation left the
+counts unchanged. Regression, fringe removal and the BP residual used
+28, 28 and 12 bytes of additional shared memory per invocation for
+private temporaries. The revised versions of all three shaders had no local
+loads or stores and used only the shared memory declared in the source.
+These observations apply to the RTX 5080 and driver 620.73.04.
+
+Candidate windows still undergo full FP64 evaluation before model
+selection. Omitting that step changed 1,540 model choices in a stress
+test of 524,288 windows. Against the previous Vulkan implementation,
+all 42 P16 cases matched exactly. Across 40 float cases two chroma
+samples changed by at most 1.50 × 10⁻⁸. All 880 additional stress
+cases matched exactly.
+
 ## 4. Discussion
 
 ### 4.1 Answers to the research questions
@@ -1034,7 +1086,7 @@ python3 -m evaluation.fringe_lines --plugin "$LGCR_PLUGIN" --label current \
 ```
 
 The two commands write fresh measurements under `build/`. Sections 3.11
-and 3.12 record local engineering comparisons. The intermediate builds and timing
+through 3.13 record local engineering comparisons. The intermediate builds and timing
 source image are outside the archive. The [downsampling tests](../test/test_downsample.py)
 check stroke bleed, phase stability and ramp error on smaller fixtures.
 The [benchmark](../test/benchmark.py) accepts `--mode throughput` with
