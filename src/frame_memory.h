@@ -138,7 +138,7 @@ class FrameMemory : private FrameMemoryBase {
         size_t bytes = 0, peak = 0;
         size_t pinned = 0, hits = 0, failed = 0, capped = 0, released = 0;
         size_t deferred = 0, busy = 0, foreign = 0, unpinErrors = 0;
-        size_t frames = 0, inputs = 0, outputs = 0, full = 0;
+        size_t frames = 0, inputs = 0, outputs = 0, full = 0, cacheOnly = 0;
         double registerMs = 0, unregisterMs = 0;
 
         void unpin(void *base, Registration registration) {
@@ -225,12 +225,15 @@ class FrameMemory : private FrameMemoryBase {
             return {};
         }
 
-        void count(unsigned mask) {
+        void count(unsigned mask, bool cached) {
             std::lock_guard<std::mutex> lock(mutex);
             ++frames;
-            inputs += (mask & 7u) == 7u;
+            // A fully cached temporal window skips every upload. Its
+            // initial all-ones mask carries no evidence of direct input.
+            cacheOnly += cached;
+            inputs += !cached && (mask & 7u) == 7u;
             outputs += (mask & 24u) == 24u;
-            full += mask == 31u;
+            full += !cached && mask == 31u;
         }
 
         void detach() {
@@ -249,9 +252,9 @@ class FrameMemory : private FrameMemoryBase {
                              "LGCR Classic pinned=%zu hits=%zu failed=%zu capped=%zu "
                              "released=%zu peak_bytes=%zu limit_bytes=%zu deferred=%zu busy=%zu "
                              "foreign=%zu unpin_errors=%zu frames=%zu all_in=%zu all_out=%zu full=%zu "
-                             "register_ms=%.3f unregister_ms=%.3f\n",
+                             "cache_only=%zu register_ms=%.3f unregister_ms=%.3f\n",
                              pinned, hits, failed, capped, released, peak, budget->limit, deferred, busy, foreign,
-                             unpinErrors, frames, inputs, outputs, full, registerMs, unregisterMs);
+                             unpinErrors, frames, inputs, outputs, full, cacheOnly, registerMs, unregisterMs);
         }
     };
 
@@ -343,9 +346,9 @@ class FrameMemory : private FrameMemoryBase {
     }
 
     // Bits 0..2 cover input Y/U/V and bits 3..4 cover output U/V.
-    void count(unsigned mask) {
+    void count(unsigned mask, bool cached = false) {
         auto *p = pool.load();
-        if (p && p->stats) p->count(mask);
+        if (p && p->stats) p->count(mask, cached);
     }
 };
 

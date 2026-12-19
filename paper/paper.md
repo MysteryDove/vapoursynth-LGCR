@@ -369,8 +369,10 @@ and ablations are diagnostic and are not corrected for multiple comparisons.
 
 The benchmark implementation, raw CSV files, generated Markdown reports, and
 protocol are under `evaluation/`. The plugin is a C++17 VapourSynth plugin.
-`make eval-results` regenerates all synthetic results; `make check` runs plugin,
-scalar/AVX2, regression, battery, and metric tests.
+The original `make eval-results` target covers development, the main test,
+ablations, siting and phase. Separate targets run the supplemental studies.
+See [Reproducibility and Data Availability](#reproducibility-and-data-availability)
+for the revision and commands for each study.
 
 The non-Jinc study is supplemental. After the main test results were known, a
 development-only screen selected Lanczos4 by the same edge-MAE endpoint. Its
@@ -715,10 +717,12 @@ opposing magenta and green shoulders because the color channels are
 displaced. An artist can also paint the same pair of colors. We use three
 checks before changing the tint $t=(U+V)/2$.
 
-1. **Ridge shape.** Horizontal and vertical profiles must show a bright,
-   nearly neutral peak, opposing shoulders and weak outer tails. The
-   center of $(U-V)/2$ must lie outside the interval between its two
-   flanks. A monotone transition between two colors fails this check.
+1. **Ridge shape and color support.** We test horizontal and vertical
+   profiles independently. Either can qualify. A candidate needs a bright,
+   nearly neutral peak, opposing shoulders and weak outer tails. For
+   $c=(U-V)/2$, the values four pixels to either side must differ by
+   more than 0.012, and the center must lie outside their interval.
+   This excludes both uniform and monotone $c$ profiles.
 2. **Spatial consistency.** Color that continues along the edge reduces
    confidence. Where the surrounding image provides independent evidence,
    a 7 × 7 fit on the input chroma grid tests the displacement model
@@ -730,9 +734,10 @@ checks before changing the tint $t=(U+V)/2$.
    affected input sample by more than $2/255$. This budget applies to
    one proposal at a time. Neighboring edits can have a larger joint effect.
 
-Let $w$ be the resulting confidence and $t_0,t_1$ the tint before and
-after BP. The BP guard removes a fraction $w$ of any increase in tint
-magnitude. Suppression then attenuates the tint that remains.
+Where proposals overlap, we take the maximum confidence $w$ at each
+pixel. Let $t_0,t_1$ be the tint before and after BP. The BP guard
+removes a fraction $w$ of any increase in tint magnitude. Suppression
+then attenuates the tint that remains.
 
 $$
 t_g = t_1 - w\,\mathrm{sign}(t_1)\max(0,|t_1|-|t_0|), \qquad
@@ -742,49 +747,93 @@ $$
 The guard alone returns $t_g$. Both operations subtract equal amounts
 from U and V, preserving Y and U−V before clipping and quantization.
 
-We used [paired short strokes](../evaluation/fringe_lines.py) with identical
-luma, endpoints and background. One member carried a displacement proportional
-to the difference between two shifted luma profiles. The other had deliberately
-painted shoulders of opposite hue. The reference removed the displacement
-and retained the paint. We crossed 36 orientations at 5° intervals with two
-phases and two sampling filters (area and Lanczos3), using left-sited P16.
-Each entry is mean absolute U/V error within four pixels of the stroke axis
-along its visible length, in 8-bit code units. Lower is better.
+**Paired experiment.** We varied two factors that affect detection,
+stroke length and background color. In each [pair](../evaluation/fringe_lines.py)
+we held luma, endpoints and background fixed. One member carried a
+displacement proportional to the difference between two shifted luma
+profiles. The other had deliberately painted shoulders of opposite
+hue. The reference removed the displacement and retained the paint.
+Each condition crossed 36 orientations at 5° intervals with two phases
+and two sampling filters (area and Lanczos3), using left-sited P16.
+This gave 144 pairs per condition, or 1,152 inputs in all.
 
-| Target | Cases | Algo 7 | BP guard only | Algo 8 |
-|---|---:|---:|---:|---:|
-| Remove displacement | 144 | 6.353 | 6.352 | 4.073 |
-| Preserve painted shoulders | 144 | 1.074 | 1.074 | 1.135 |
+Short strokes faded at the ends. Long strokes extended across the
+image. The structured background placed a dip in $c$ across a color
+transition to provide the detector with independent evidence. The
+control had $c=0$ everywhere. We measured mean absolute U/V error
+within four pixels of the visible stroke axis, excluding the image
+border on long strokes. Values are in 8-bit code units. The counts
+compare Algo 8 with Algo 7 on the corresponding target.
 
-Algo 8 reduced error on all 144 displaced strokes. It increased error on
-10 painted strokes and left the other 134 unchanged in the measured band.
-On a separate set of 864 uninterrupted lines with one or two hues, the
-measured samples were identical to Algo 7. These are variations of a few
-geometries. Their counts cannot estimate how often the filter will mistake
-paint for a fringe in released material. Short two-tone details remain a
-reason to inspect the result before enabling Algo 8.
+| Stroke | Background | Displaced MAE 7 → 8 | Improved | Painted MAE 7 → 8 | Worsened |
+|---|---|---:|---:|---:|---:|
+| Short | Structured | 6.353 → 4.073 | 144 | 1.074 → 1.135 | 10 |
+| Short | $c=0$ | 6.360 → 6.360 | 0 | 0.942 → 0.942 | 0 |
+| Long | Structured | 7.083 → 7.083 | 0 | 0.849 → 0.849 | 0 |
+| Long | $c=0$ | 7.166 → 7.166 | 0 | 0.764 → 0.764 | 0 |
+
+Algo 8 changed only short strokes on structured backgrounds in the
+measured band. The largest change to an intended color was 8.02 code
+units in one chroma channel. A separate set of 864 uninterrupted lines
+with one or two hues also gave identical samples to Algo 7. Those lines
+all had $c=0$, so the color support check alone excludes them. They
+cannot establish whether the later checks protect painted lines.
+
+**Ablation.** We [removed one safeguard at a time](../evaluation/fringe_ablation.py)
+from the CPU implementation, leaving the other checks and suppression
+active. Each row shows the full method followed by the variant on the
+indicated group of 144 pairs. The final column counts painted cases
+with higher error than Algo 7.
+
+| Omitted safeguard | Stroke and background | Displaced MAE | Painted MAE | Painted cases worsened |
+|---|---|---:|---:|---:|
+| Color support | Short, $c=0$ | 6.360 → 3.839 | 0.942 → 1.012 | 0 → 10 |
+| Continuity along the stroke | Long, structured | 7.083 → 4.168 | 0.849 → 3.056 | 0 → 144 |
+| Local displacement fit | Short, structured | 4.073 → 4.068 | 1.135 → 3.041 | 10 → 144 |
+| Residual limit | Short, structured | 4.073 → 4.036 | 1.135 → 1.135 | 10 → 10 |
+| BP guard | Short, structured | 4.073 → 4.073 | 1.135 → 1.135 | 10 → 10 |
+
+The continuity check protected all long painted strokes on structured
+backgrounds at the cost of missing genuine displacements there. For
+short strokes on those backgrounds, the local fit protected 134 painted
+cases with little change in displacement error. Removing the residual
+limit improved mean displacement error but increased the largest
+change to a painted sample from 8.02 to 8.37 code units. The BP guard
+had little effect here. With the guard alone and suppression disabled,
+the short structured group scored 6.352 on displacement and 1.074 on
+paint, close to Algo 7.
+
+These are variations of a few geometries. Their counts cannot estimate
+how often the filter will miss a fringe or mistake paint for a fringe
+in released material.
 
 ### 3.11 Downsampling and temporal reconstruction
 
 **Downsampling.** The optional `Downsample(quality=3)` uses joint chroma
 gradients to distinguish isolated strokes from repeating patterns, even at
 constant luma. A narrow pulse receives a blend of local and averaged color.
-Soft transitions receive a correction near their shoulders. We compared
-two development builds of this mode, holding Spline36 and strength 1 fixed.
-The earlier build lacked the pulse and shoulder refinements and used a
-wider transition at the frequency cutoff. Mode 0 remains the default.
+Soft transitions receive a correction near their shoulders. Mode 0 remains
+the default.
 
-We generated 96 × 96 float images with chroma endpoints (−0.25, 0.20)
-and (0.25, −0.20). We crossed 13 angles, four phases and six chroma
-locations. After bilinear reconstruction we measured only error toward
-the color across the boundary, one to six pixels outside the stroke or
-transition. Averaged over U and V in 8-bit code units, bleed fell from
-2.188 to 1.939 for one-pixel lines, from 1.543 to 1.451 for three-pixel
-lines and from 0.119 to 0.108 for four-pixel ramps. Steps stayed at 1.441.
-The average hides a 4.1% increase on centered ramps. On a separate test
-with partially covered lines and centered siting, the mean difference
-after aligning a one-pixel pan rose from 1.175 to 1.236. Reduced bleed
-therefore does not guarantee greater stability in motion.
+The [regression tests](../test/test_downsample.py) check how this mode
+handles bleed, motion and soft transitions on 96 × 96 float inputs.
+We used Spline36 at strength 1. The following limits are test criteria
+in 8-bit code units. The current implementation passed all three checks.
+
+- **Stroke bleed.** After bilinear reconstruction, mean absolute U/V
+  error one to six pixels outside the stroke must stay below 1.90 for
+  one-pixel strokes and 1.52 for three-pixel strokes, averaging four
+  slopes, two phases and six chroma locations.
+- **Phase stability.** After aligning a one-pixel pan of a partially
+  covered stroke, the mean absolute change in bilinearly reconstructed
+  U must stay below 2.45 for left siting and 1.48 for centered siting.
+  This check spans six widths, four slopes and four phases.
+- **Soft edges.** Across four slopes and six chroma locations, mean
+  absolute U/V error within eight pixels of a four-pixel ramp's center
+  must stay below 0.50 after Algo 7 reconstruction.
+
+These checks limit different failure modes. Passing them does not
+establish a gain over another downsampler or eliminate flicker.
 
 **Temporal reconstruction.** `TRecon` defaults to Algo 2. With Algo 7
 or 8 it first reconstructs each frame independently. Scene-change flags
@@ -996,9 +1045,11 @@ not as a validated replacement method.
 In the exploratory follow-up, Algo 7 with Spline36 reduced mean edge
 error relative to the previous default. BP reduced error on clean mixed
 scenes by 13%. At QP 34 and 40 the difference vanished at the reported
-precision. Algo 8 reduced error on every displaced test stroke but
-increased it on 10 of 144 painted counterparts. These failures motivate
-keeping fringe suppression optional. Claims about released animation
+precision. Algo 8 reduced error on all 144 short displaced strokes
+with the structured color background, while increasing it on 10 painted
+counterparts. Long strokes and strokes without the required color
+contrast went unchanged. These limits motivate keeping fringe
+suppression optional. Claims about released animation
 still require a licensed corpus and blinded viewing tests.
 
 ## Reproducibility and Data Availability
@@ -1008,26 +1059,32 @@ Source code and evaluation scripts are hosted at
 The original [protocol](../evaluation/protocol.md), [parameters](../evaluation/config.json)
 and [archived results](../evaluation/results/) belong to `paper-v0.1`.
 Run `python3 -m evaluation.check_paper` to check the original tables.
+To regenerate the old experiments, use a separate checkout of
+`paper-v0.1` because its Make targets write into `evaluation/results/`.
+Run `make eval-results` there for the main experiments and
+`make eval-kernel-study eval-wada-confirm` for the supplemental
+comparisons. Set `VSINCLUDE` to the VapourSynth header directory.
 The admission contract and empty real-domain manifests are under
 `evaluation/corpora/`.
 
-To reproduce Sections 3.9 and 3.10 on Linux, install VapourSynth, NumPy,
-SciPy, Meson and FFmpeg with libx264. From the repository root run
+To reproduce Sections 3.9–3.11 on Linux, install VapourSynth, NumPy,
+SciPy, Meson and FFmpeg with libx264. From the repository root of the
+current revision run
 
 ```sh
-meson setup build -Dtests=false
-meson compile -C build
-export LGCR_PLUGIN="$PWD/build/liblgcr.so" OPENBLAS_NUM_THREADS=1
-python3 -m evaluation.v4_defaults --out build/p16
+meson setup build-paper -Dtests=true
+meson compile -C build-paper lgcr
+export LGCR_PLUGIN="$PWD/build-paper/liblgcr.so" OPENBLAS_NUM_THREADS=1
+python3 -m evaluation.v4_defaults --out build-paper/p16
 python3 -m evaluation.fringe_lines --plugin "$LGCR_PLUGIN" --label current \
-    --out build/lines --compact --no-charts
+    --out build-paper/lines --compact --no-charts
+python3 -m evaluation.fringe_ablation --out build-paper/ablation
+meson test -C build-paper downsample temporal
 ```
 
-The two commands write fresh measurements under `build/`. The earlier
-downsampling build in Section 3.11 is outside the archive. The
-[downsampling tests](../test/test_downsample.py) check stroke bleed,
-phase stability and ramp error on smaller fixtures. The
-[temporal tests](../test/test_temporal.py) cover motion and scene boundaries.
+The evaluation scripts write fresh measurements under `build-paper/`.
+The final command checks the downsampling limits and runs the
+[temporal tests](../test/test_temporal.py) for motion and scene boundaries.
 
 ## References
 

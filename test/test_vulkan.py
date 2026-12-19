@@ -6,7 +6,7 @@ import vapoursynth as vs
 
 from evaluation.algo7_study import mixed
 from evaluation.common import SITING, downsample_plane
-from evaluation.run import CORE as core, make_420_clip
+from evaluation.run import PRESETS, CORE as core, make_420_clip
 from gpu_temporal import check_edges, source
 
 core.num_threads = 4
@@ -47,7 +47,7 @@ def compare(ref, out, label, exact=False):
             assert delta <= .002, (label, key, delta)
             worst["model"] = max(worst["model"], delta)
     # The spatial and temporal passes can round in opposite directions on P16.
-    integer = ref.format.sample_type == vs.INTEGER
+    integer = ref.format.sample_type == vs.SampleType.INTEGER
     temporal = props.get("_LGCR_temporal_vulkan", 0)
     limit = 2 if temporal and ref.format.bits_per_sample == 16 else 1
     tol = 0 if exact else (limit if integer else 2e-5)
@@ -118,7 +118,7 @@ def check_sparse_tiles():
     sequence = core.std.Splice(clips)
     for stretch in (0, 1, 4, 5):
         check_spatial(sequence, stretch=stretch, bp=0, ms=0 if stretch == 0 else 1)
-    check_spatial(sequence.resize.Bilinear(format=vs.YUV420P16, dither_type="none"),
+    check_spatial(sequence.resize.Bilinear(format=PRESETS.YUV420P16, dither_type="none"),
                   algo=8, strength=.42, qgate=.25, ar=-1)
 
 
@@ -132,7 +132,7 @@ def check_integer_fits():
     for loc in SITING:
         c = downsample_plane(luma - .5, "area", loc)
         clips.append(make_420_clip(luma, .48*c, -.31*c, loc))
-    clip = core.std.Splice(clips).resize.Bilinear(format=vs.YUV420P16, dither_type="none")
+    clip = core.std.Splice(clips).resize.Bilinear(format=PRESETS.YUV420P16, dither_type="none")
     for reg in (.005, .0005):
         check_spatial(clip, algo=8, sparse=False, reg=reg)
 
@@ -166,7 +166,7 @@ def check_optional_passes():
 
     q = downsample_plane(.33 * (bright(.35) - bright(-.35)), "area", "left")
     tip = make_420_clip(y, q + base, q - base, "left")
-    for clip in (tip, tip.resize.Bilinear(format=vs.YUV420P16, dither_type="none")):
+    for clip in (tip, tip.resize.Bilinear(format=PRESETS.YUV420P16, dither_type="none")):
         plain = render(clip).get_frame(0)
         protected = check_spatial(clip, algo=8).get_frame(0)
         assert not np.array_equal(plain[1], protected[1])

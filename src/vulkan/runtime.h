@@ -93,9 +93,13 @@ struct Buffer {
 #endif
     Buffer() = default;
     Buffer(const Buffer &) = delete;
+    Buffer &operator=(const Buffer &) = delete;
     ~Buffer();
     // Allocations have a fixed capacity and follow the filter or slot lifetime.
     void allocate(Device &dev, VkDeviceSize bytes, Memory type = Memory::Scratch);
+
+  private:
+    void acquire(Device &dev, VkDeviceSize bytes, Memory kind);
 };
 
 constexpr uint32_t compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;

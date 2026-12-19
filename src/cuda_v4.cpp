@@ -164,8 +164,13 @@ struct CudaV4 {
         }
     };
 };
-std::shared_ptr<CudaV4> makeCudaV4() {
-    return std::make_shared<CudaV4>();
+const char *setupCudaV4(LGCRData &d) {
+    const size_t n = size_t(d.outW / 2) * (d.outH / 2);
+    if (n > INT32_MAX / (v4Planes + frontPlanes))
+        return "LGCR: frame exceeds the CUDA workspace indexing limit";
+    if (const char *error = checkCudaV4(d.outH, d.sparse)) return error;
+    d.cudaV4 = std::make_shared<CudaV4>();
+    return nullptr;
 }
 
 bool reconstructCuda(const LGCRData &d, const VSFrame *src, VSFrame *dst, const VSAPI *api, VSCore *core,
@@ -173,7 +178,6 @@ bool reconstructCuda(const LGCRData &d, const VSFrame *src, VSFrame *dst, const 
     async = false;
     const int w = d.outW / 2, h = d.outH / 2;
     const size_t n = size_t(w) * h;
-    if (n > INT32_MAX / (v4Planes + frontPlanes)) return false;
     const auto &fmt = d.viOut.format;
     const size_t unit = fmt.bytesPerSample;
     // TRecon registers its uploads on cache misses and its output at fusion.

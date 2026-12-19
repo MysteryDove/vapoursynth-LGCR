@@ -59,7 +59,7 @@ To keep the previous guided Lanczos3 default, use `core.lgcr.Recon(src, algo=2)`
 | `width`, `height` | Input size | Resize luma and chroma together, e.g. `width=3840, height=2160`. |
 | `loc` | Frame metadata | Fix shifted color with `"left"` or `"center"`. Keep `_ChromaLocation` for top or bottom siting. |
 | `bm` | `False` | Denoise chroma using similar patches. See the edge mask below to protect detail. |
-| `backend` | `"cpu"` | Choose `"cuda"` or `"vulkan"` for same-size 4:2:0 with Algo 7/8, Spline36 and positive strength. |
+| `backend` | `"cpu"` | `"cuda"` and `"vulkan"` require same-size 4:2:0, Algo 7/8, Spline36 and `strength > 0`. Keep `area`, `soft`, `fallback` and `texture` enabled. |
 
 <details>
 <summary>Protect edges when using BM</summary>
@@ -122,8 +122,8 @@ An explicit value overrides that limit. Adaptive BP can skip unreliable correcti
 | `bpsoft` | `True` | Adjust the adaptive filter mix to protect soft edges. |
 | `bplocal` | `True` | With adaptive BP and `abp`, use local confidence to scale each correction. |
 | `bpbleed` | `True` | With adaptive BP and `abp`, limit color spread across boundaries. |
-| `fringe` | On for 8 only | Suppress opposing purple and green tints around narrow highlights. Can fade intentional two-tone lines. |
-| `fringebp` | Follows `fringe` | Stop BP from strengthening detected fringes. Use `fringe=False, fringebp=True` for this protection alone. |
+| `fringe` | On for 8 only | Reduce purple and green fringes on short highlights where the background colors differ. Long fringes may remain. Painted two-tone details can fade. |
+| `fringebp` | Follows `fringe` | Limit how much BP strengthens detected fringes. Use `fringe=False, fringebp=True` for this protection alone. |
 
 Fringe controls require Algo 7/8, same-size 4:2:0 and positive `strength`.
 On 7/8, `bpkernel` also accepts `"lanczos"` (3 lobes), `"triangle"` or `"mix"` (equal Area and Lanczos).
@@ -179,7 +179,8 @@ e.g. `core.lgcr.Recon(src, algo=2, sratio=0.10)` if color crosses a sharp edge.
 Sharpen also accepts `sigma`, `sratio` and `ar`. TRecon requires a known frame
 count and respects `_SceneChangePrev` and `_SceneChangeNext`. It accepts Recon's
 `strength`, `kernel`, `loc`, `sigma`, `stretch`, `ms`, `ar`, `bm`, `bp` and `bpkernel`.
-Algo 2 also accepts `sratio`, `sdb`, `gsigma` and `ridge`. On 7/8, `fringe` and
+Algo 2 also accepts `sratio`, `sdb`, `gsigma` and `ridge`. It skips neighbors
+with different chroma siting unless you set `loc`. On 7/8, `fringe` and
 `fringebp` work as above.
 
 `core.lgcr.TRecon(src, algo=7, backend="vulkan")` runs reconstruction, motion search

@@ -98,7 +98,7 @@ struct CudaTemporal {
             for (int k = 0; k < 3; ++k)
                 frame.plane[k] = {entry.image.p + k * bytes, pitch};
         }
-        classic.prepare(core, api, nullptr, dst, pinned);
+        classic.prepare(core, api, nullptr, dst, pinned, misses == 0);
         writeCudaProps(dst, options, lease.entries[0]->model, false, api);
         // Only download the fused U/V. Y is already shared with the input.
         // At an isolated scene cut, download the unmodified center instead.

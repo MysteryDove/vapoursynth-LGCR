@@ -436,7 +436,7 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
     VSFrame *dst = vsapi->newVideoFrame2(
         &d->viOut.format, d->outW, d->outH, planeSources, sourcePlanes, src, core);
     auto *props = spatialProps(dst, vsapi);
-    if (d->cudaV4) {
+    if (d->cudaRequested) {
         vsapi->mapSetInt(props, "_LGCR_cuda_pipeline", 0, maReplace);
         vsapi->mapSetInt(props, "_LGCR_bp_cuda", 0, maReplace);
         vsapi->mapSetInt(props, "_LGCR_gpu_io", 0, maReplace);
@@ -1035,8 +1035,7 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
     // and the original kernel for scripts that pin an older algorithm.
     const bool v4 = d->usesCompetingModels();
     const bool defaultSpline = v4 && vsapi->mapNumElements(in, "taps") <= 0;
-    const char *kname = vsapi->mapGetData(in, "kernel", 0, &err);
-    std::string k = err ? (defaultSpline ? "spline36" : "lanczos") : kname;
+    const auto k = stringOption(in, vsapi, "kernel", defaultSpline ? "spline36" : "lanczos");
     if (k == "bilinear") {
         d->kernel = Kernel::Bilinear;
         d->support = 1.0;
@@ -1117,9 +1116,8 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
     d->arMargin = read("ar", 0.0);
     d->reg = read("reg", 0.005);
 
-    const char *loc = vsapi->mapGetData(in, "loc", 0, &err);
-    if (!err) {
-        std::string l = loc;
+    if (vsapi->mapNumElements(in, "loc") > 0) {
+        const auto l = stringOption(in, vsapi, "loc", "");
         if (l == "left") d->shiftX = -0.5;
         else if (l == "center") d->shiftX = 0.0;
         else {
@@ -1147,8 +1145,7 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
     d->texture = flag("texture", true);
     d->fallback = flag("fallback", true);
     d->adaptiveBP = flag("abp", v4);
-    const char *name = vsapi->mapGetData(in, "backend", 0, &err);
-    const std::string backend = err ? "cpu" : std::string(name, vsapi->mapGetDataSize(in, "backend", 0, nullptr));
+    const auto backend = stringOption(in, vsapi, "backend", "cpu");
     const bool vulkan = backend == "vulkan";
     if (vulkan && !v4) {
         fail("LGCR: Vulkan requires algo=7 or 8");
@@ -1170,7 +1167,7 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
             fail("LGCR: CUDA requires algo=7 or 8");
             return;
         }
-        d->cudaV4 = makeCudaV4();
+        d->cudaRequested = true;
 #else
         fail("LGCR: CUDA requested without CUDA support (build with -Dcuda=true)");
         return;
@@ -1180,8 +1177,7 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
     d->bpSoft = flag("bpsoft", true);
     d->bpLocal = flag("bplocal", true);
     d->bpBleed = flag("bpbleed", true);
-    const char *bpName = vsapi->mapGetData(in, "bpkernel", 0, &err);
-    const std::string model = err ? (v4 ? "adaptive" : "area") : bpName;
+    const auto model = stringOption(in, vsapi, "bpkernel", v4 ? "adaptive" : "area");
     if (model == "area") d->bpKernel = BPKernel::Area;
     else if (model == "lanczos") d->bpKernel = BPKernel::Lanczos;
     else if (model == "triangle") d->bpKernel = BPKernel::Triangle;
@@ -1235,11 +1231,11 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
         fail("LGCR: experimental fringe correction requires algo=7 or 8, same-size 420 and strength>0");
         return;
     }
-    if ((d->cudaV4 || vulkan) && (d->kernel != Kernel::Spline36 || !d->area || !d->soft || !d->fallback ||
+    if ((d->cudaRequested || vulkan) && (d->kernel != Kernel::Spline36 || !d->area || !d->soft || !d->fallback ||
                       !d->texture || d->strength <= 0 || fmt->subSamplingW != 1 ||
                       fmt->subSamplingH != 1 || d->outW != d->viIn->width || d->outH != d->viIn->height)) {
-        fail(vulkan ? "LGCR: backend='vulkan' requires same-size 420 algo 7 or 8 with Spline36, strength>0"
-                    : "LGCR: backend='cuda' requires same-size 420 algo 7 or 8 with Spline36, strength>0");
+        fail("LGCR: CUDA and Vulkan require same-size 420 algo 7 or 8 with Spline36, strength>0 "
+             "and area, soft, fallback and texture enabled");
         return;
     }
     // Keep the published selector reproducible for scripts that explicitly
@@ -1263,7 +1259,7 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
             fail("LGCR: external GPU frame handoff requires R81 or later");
             return;
         }
-        if ((!d->cudaV4 && !vulkan) || d->needsHostEstimate()) {
+        if ((!d->cudaRequested && !vulkan) || d->needsHostEstimate()) {
             fail("LGCR: GPU frames require backend='cuda' or 'vulkan' with adaptive or fixed BP or bp=0");
             return;
         }
@@ -1295,6 +1291,14 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
 #endif
     std::shared_ptr<CudaTemporal> gpu;
 #if LGCR_ENABLE_CUDA
+    if (d->cudaRequested) {
+        // Host frames can use the CPU for both passes. A resident frame
+        // cannot be read by the CPU without an explicit download.
+        if (const char *error = setupCudaV4(*d); error && d->resident) {
+            fail(error);
+            return;
+        }
+    }
     if (fuse && d->cudaV4) {
         gpu = makeCudaTemporal(*d);
         if (d->resident && !gpu) {

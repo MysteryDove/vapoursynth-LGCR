@@ -275,7 +275,7 @@ struct VulkanBackend {
         for (int i = 0; i <= count; ++i) entries[i]->ready = true;
         lock.unlock();
         sub.wait();
-        classic.count(direct);
+        classic.count(direct, misses == 0);
         sub.writeProfile(props, api);
         auto *mapped = static_cast<const uint8_t *>(download.mapped);
         for (int i : {0, 1})

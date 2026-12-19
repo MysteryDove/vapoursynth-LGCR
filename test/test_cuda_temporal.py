@@ -34,7 +34,7 @@ def compare(ref, out, label, exact=False):
     # On correlated P16 edges the two passes can round in opposite
     # directions. This also occurs with CPU fusion of CUDA spatial taps.
     integer_tol = 2 if out.format.bits_per_sample == 16 else 1
-    tol = 0 if exact or hidden else (integer_tol if out.format.sample_type == vs.INTEGER else 2e-5)
+    tol = 0 if exact or hidden else (integer_tol if out.format.sample_type == vs.SampleType.INTEGER else 2e-5)
     for p in (1, 2):
         error = np.abs(np.asarray(out[p], dtype=float) - np.asarray(ref[p])).max()
         assert error <= tol, (label, p, error)

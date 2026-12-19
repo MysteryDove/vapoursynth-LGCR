@@ -4,6 +4,7 @@
 #include "cuda_moments.cuh"
 #include "fit.h"
 #include "fringe_common.h"
+#include <algorithm>
 #include <type_traits>
 namespace lgcr {
 namespace {
@@ -1100,13 +1101,14 @@ markFringe(FringeView view, unsigned *mask, unsigned *marked, int blocks) {
 
 template <class T>
 __global__ void finishFringe(int w, int h, const float *before, const float *after, const unsigned *mask,
-                             const unsigned *marked, bool guard, bool suppress, Output<T> dst) {
+                             const unsigned *marked, bool guard, bool suppress, Output<T> dst, int firstRow) {
     // Match the projection grid. Without BP, this kernel also packs
     // unmarked regions and there is no separate projection buffer.
-    if (marked && !marked[blockIdx.y * gridDim.x + blockIdx.x]) return;
+    const int row = firstRow + blockIdx.y;
+    if (marked && !marked[row * gridDim.x + blockIdx.x]) return;
     const int x = 2 * (blockIdx.x * pairsPerBlock + threadIdx.x);
     if (threadIdx.x >= pairsPerBlock || x >= w) return;
-    const int y = 2 * blockIdx.y;
+    const int y = 2 * row;
     auto finish = [&](int col, int row) {
         const int p = row * w + col, q = p + w * h;
         const float u = after[p], v = after[q];
@@ -1125,7 +1127,32 @@ __global__ void finishFringe(int w, int h, const float *before, const float *aft
 }
 
 #include "cuda_estimate.cuh"
+
+constexpr int maxGridY = 65535;
+
+// Preserve four-row residual tiles across launch boundaries. All residual
+// strips must finish before any update can read the neighboring rows.
+template <class Launch> void launchStrips(int height, Launch launch) {
+    constexpr int rows = maxGridY & ~3;
+    for (int start = 0; start < height; start += rows)
+        launch(start, std::min(rows, height - start));
+}
 } // namespace
+
+const char *checkCudaV4(int height, bool sparse) {
+    // The sparse tensor and dense transfer have the tightest remaining
+    // height limits. BP and fringe use multiple launches for tall images.
+    if (height > maxGridY * (sparse ? seedRows : 8))
+        return "LGCR: frame height exceeds the CUDA grid limit";
+    // All spatial and temporal kernels share one CUDA image. Enumerating
+    // a device alone does not guarantee a loadable cubin or PTX target.
+    cudaFuncAttributes attributes{};
+    if (cudaFuncGetAttributes(&attributes, residual) != cudaSuccess) {
+        cudaGetLastError();
+        return "LGCR: resident frames require a CUDA device compatible with this build";
+    }
+    return nullptr;
+}
 
 bool launchV4(void *native, V4Job j, float *d) {
     auto s = static_cast<cudaStream_t>(native);
@@ -1234,13 +1261,17 @@ bool launchV4(void *native, V4Job j, float *d) {
     // BP is the first consumer of the model. Join before releasing the bank.
     if (j.frontStream && cudaStreamWaitEvent(s, ready) != cudaSuccess) return false;
     if (project) {
-        residual<<<dim3((w + strip - 1) / strip, h), strip, 0, s>>>(j.bp, d, d + 11 * n, d + 12 * n, model,
-                                                                    j.inputs + 8 * n);
+        launchStrips(h, [&](int start, int rows) {
+            residual<<<dim3((w + strip - 1) / strip, rows), strip, 0, s>>>(
+                j.bp, d, d + 11 * n, d + 12 * n, model, j.inputs + 8 * n, start);
+        });
         dispatch([&](auto type) {
             Output<decltype(type)> dst{{j.dst[1], j.dst[2]}, float(peak)};
             auto apply = [&](auto sparse) {
-                update<decltype(type), decltype(sparse)::value><<<dim3(blocks, h, 2), strip, 0, s>>>(
-                    j.bp, d, d + 11 * n, model, j.inputs + 8 * n, dst, marked, projected);
+                launchStrips(h, [&](int start, int rows) {
+                    update<decltype(type), decltype(sparse)::value><<<dim3(blocks, rows, 2), strip, 0, s>>>(
+                        j.bp, d, d + 11 * n, model, j.inputs + 8 * n, dst, marked, projected, start);
+                });
             };
             if (fringe)
                 apply(std::true_type{});
@@ -1251,8 +1282,10 @@ bool launchV4(void *native, V4Job j, float *d) {
     if (fringe) {
         dispatch([&](auto type) {
             Output<decltype(type)> dst{{j.dst[1], j.dst[2]}, float(peak)};
-            finishFringe<<<dim3(blocks, h), strip, 0, s>>>(W, H, d, project ? projected : d, mask, marked,
-                                                           j.fringeBP, j.fringe, dst);
+            launchStrips(h, [&](int start, int rows) {
+                finishFringe<<<dim3(blocks, rows), strip, 0, s>>>(
+                    W, H, d, project ? projected : d, mask, marked, j.fringeBP, j.fringe, dst, start);
+            });
         });
     } else if (!project && !j.directFloat) {
         dispatch([&](auto type) {

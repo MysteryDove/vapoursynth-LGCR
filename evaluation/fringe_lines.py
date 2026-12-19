@@ -125,15 +125,17 @@ def extended_cases():
                    mae_guard=np.abs(guard-target).mean(), mae5=np.abs(full-target).mean())
 
 
-def compact_pair(angle, phase):
+def compact_pair(angle, phase, *, continuous=False, colored=True):
     """Keep the background, luma ridge and endpoints identical for both labels."""
     a = np.deg2rad(angle)
     along = (Y - 48) * np.cos(a) - (X - 48) * np.sin(a)
     t = (X - 48) * np.cos(a) + (Y - 48) * np.sin(a) - phase
-    alpha = np.clip(6.5 - np.abs(along), 0, 1)
+    alpha = 1. if continuous else np.clip(6.5 - np.abs(along), 0, 1)
     y = .25 + (luma(t) - .25) * alpha
-    mask = (alpha > 0) & (np.abs(t) <= 4)
+    mask = (INTERIOR if continuous else alpha > 0) & (np.abs(t) <= 4)
     offset = .042 * np.tanh(t / 2.) + .07 - .09 * np.exp(-.5 * (t / 1.7)**2)
+    if not colored:
+        offset = np.zeros_like(t)
     pigments = paint(t, 4, .045) * alpha
     shift = .33 * (luma(t + .3) - luma(t - .3)) * alpha
     return y, offset, mask, pigments, shift

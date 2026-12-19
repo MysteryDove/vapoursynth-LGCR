@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
-set -eu
+set -euo pipefail
 
 output=${1:?output path required}
-ref=${2:-HEAD}
+ref=${2:?baseline revision required}
 vsinclude=${VSINCLUDE:?VSINCLUDE must point to VapourSynth headers}
 cxx=${CXX:-g++}
 cxxflags=${CXXFLAGS:--O3 -std=c++17 -fPIC -Wall -Wextra -mavx2 -mfma}
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 
+echo "Building numerical baseline from $ref"
 git archive "$ref" src | tar -x -C "$tmp"
 sources=(pipeline.cpp cuda_backend.cpp workspace.cpp maps.cpp kernels.cpp recon.cpp algos.cpp bm.cpp downsample.cpp plugin.cpp)
 # Older baseline revisions predate the spatial and temporal split.
-for source in algo7.cpp degradation.cpp temporal.cpp; do
+for source in algo7.cpp degradation.cpp temporal.cpp cuda_v4.cpp cuda_temporal.cpp; do
     if [[ -f "$tmp/src/$source" ]]; then sources+=("$source"); fi
 done
 paths=()

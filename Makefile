@@ -51,6 +51,9 @@ PYTHON  ?= $(HOME)/vapoursynth/bin/python3
 BENCHMARK_ARGS ?=
 ASAN_FLAGS := -O1 -g -std=c++17 -fPIC -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer
 BUILD_CONFIG := .lgcr-build-config
+# Compare the legacy algorithms against the PR base, or the last pre-Algo 7
+# main snapshot for local, push and release builds.
+BASELINE_REF ?= $(or $(PR_BASE_SHA),2f1d63b6119f06a1a03e6c4ce711e629519dbce0)
 
 all: $(TARGET)
 
@@ -104,9 +107,14 @@ plane-sharing-check: $(TARGET)
 stream: test/stream
 	./test/stream --threads 1 --cpu-list 0
 
-liblgcr_baseline.so: $(HWY_HEADER) test/build_baseline.sh $(BUILD_CONFIG)
+.lgcr-baseline-ref: FORCE
+	@sha=$$(git rev-parse --verify --quiet '$(BASELINE_REF)^{commit}') || { \
+		echo "Fetch the baseline commit $(BASELINE_REF) or specify BASELINE_REF" >&2; exit 1; }; \
+	if test "$$sha" != "$$(cat $@ 2>/dev/null)"; then printf '%s\n' "$$sha" > $@; fi
+
+liblgcr_baseline.so: $(HWY_HEADER) test/build_baseline.sh $(BUILD_CONFIG) .lgcr-baseline-ref
 	VSINCLUDE=$(VSINCLUDE) CXX=$(CXX) CXXFLAGS='$(CXXFLAGS) $(SIMD_FLAGS)' \
-		bash test/build_baseline.sh $@ $(BASELINE_REF)
+		bash test/build_baseline.sh $@ "$$(cat .lgcr-baseline-ref)"
 
 baseline-plugin: liblgcr_baseline.so
 
@@ -209,7 +217,7 @@ asan-check: liblgcr_asan.so
 
 clean:
 	rm -f $(TARGET) liblgcr_scalar.so liblgcr_baseline.so liblgcr_asan.so test/test_pipeline \
-		test/test_pipeline_cuda test/test_plane test/test_sparse_workset test/stream $(BUILD_CONFIG) src/*.o
+		test/test_pipeline_cuda test/test_plane test/test_sparse_workset test/stream $(BUILD_CONFIG) .lgcr-baseline-ref src/*.o
 
 .PHONY: all check pipeline-check plane-check plane-sharing-check sparse-workset-check numerical-equivalence-check cuda-framework-check paper-check asan-check benchmark uprofile stream baseline-plugin eval-dev eval-test eval-ablation eval-siting eval-phase eval-kernels eval-kernel-confirm eval-kernel-study eval-wada-confirm eval-corpora eval-bm eval-results clean FORCE
 

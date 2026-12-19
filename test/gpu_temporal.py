@@ -6,7 +6,8 @@ core = vs.core
 
 
 def source(bits, w, h, count, pan, cut=None, hue_cut=False, correlated=False, periodic=False):
-    fmt = core.query_video_format(vs.YUV, vs.FLOAT if bits == 32 else vs.INTEGER, bits, 1, 1)
+    sample_type = vs.SampleType.FLOAT if bits == 32 else vs.SampleType.INTEGER
+    fmt = core.query_video_format(vs.ColorFamily.YUV, sample_type, bits, 1, 1)
     blank = core.std.BlankClip(format=fmt, width=w, height=h, length=count)
 
     def fill(n, f):
@@ -64,7 +65,7 @@ def check_ties(render, compare):
 def check_confidence_boundary(render, compare):
     # For 64 identical chroma residuals a tree reduction and row-order
     # accumulation fall on opposite sides of the 0.05 confidence cutoff.
-    fmt = core.query_video_format(vs.YUV, vs.FLOAT, 32, 1, 1)
+    fmt = core.query_video_format(vs.ColorFamily.YUV, vs.SampleType.FLOAT, 32, 1, 1)
     a = core.std.BlankClip(format=fmt, width=16, height=16, length=1, color=[.5, 0., 0.])
     for tsad, delta in [(.019, .005408114288002253), (.021, .005977385677397251)]:
         b = core.std.BlankClip(a, color=[.5, delta, 0.])

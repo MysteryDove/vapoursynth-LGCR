@@ -260,6 +260,16 @@ def test_fringe():
 
     v7 = render()
     v8 = render(algo=8)
+    # Reference cross-sections from 12040c3. Pin both the adaptive BP result
+    # and the tint correction independently of the CPU/GPU agreement tests.
+    np.testing.assert_allclose(v7[:, 16, 29:34], [
+        [.02523212, -.00330382, -.02279391, -.02279391, .01851603],
+        [.06131710, .07085409, .03016175, -.04189835, -.10579462],
+    ], atol=2e-5, rtol=0)
+    np.testing.assert_allclose(v8[:, 16, 29:34], [
+        [-.00198650, -.03463470, -.02503769, .00900870, .04602893],
+        [.03409848, .03952320, .02791797, -.01009574, -.07828172],
+    ], atol=2e-5, rtol=0)
     np.testing.assert_array_equal(render(algo=7), v7)
     np.testing.assert_array_equal(render(fringe=True), v8)
     np.testing.assert_array_equal(render(algo=8, fringe=False), v7)

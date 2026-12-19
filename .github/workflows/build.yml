@@ -19,6 +19,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The numerical oracle is built from another revision.
+          fetch-depth: 0
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -28,6 +31,8 @@ jobs:
         run: python -m pip install "VapourSynth==79" numpy pillow scipy "meson>=1.2" ninja
 
       - name: Run correctness gates
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           VSINCLUDE="$(python -c 'import pathlib, vapoursynth; print(pathlib.Path(vapoursynth.__file__).parent / "include")')"
           meson setup build -Dvsinclude="$VSINCLUDE"
@@ -67,7 +72,7 @@ jobs:
           done
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)"
           test -f "$VK_DRIVER_FILES"
-          meson test -C build --print-errorlogs vulkan no_gpu
+          meson test -C build --print-errorlogs vulkan_buffer vulkan no_gpu
 
   package:
     name: Package ${{ matrix.target }}
@@ -93,6 +98,14 @@ jobs:
         run: |
           python -m pip install "meson>=1.2" ninja numpy "VapourSynth==79"
           python -m pip install --only-binary=:all: --target "${{ runner.temp }}/vs81" "VapourSynth==81"
+      - name: Compile the default Meson configuration including test targets
+        if: runner.os == 'Windows'
+        env:
+          CXX: cl
+        run: |
+          meson setup build-default "-Dvsinclude=${{ runner.temp }}/vs81/vapoursynth/include"
+          meson compile -C build-default
+          meson test -C build-default --no-rebuild --print-errorlogs pipeline plane sparse_workset v4 v4_scalar
       - name: Install shader compiler
         if: runner.os == 'Linux'
         run: |

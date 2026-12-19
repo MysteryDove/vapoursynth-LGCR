@@ -94,13 +94,9 @@ jobs:
             "dist/lgcr-$TAG-macos-arm64.tar.gz"
           )
           for archive in "${archives[@]}"; do test -s "$archive"; done
-          # gh ignores --target when a tag already exists. Recheck after
-          # the build so the packages cannot be attached to an older tag.
-          remote_tag="$(git ls-remote --tags origin "refs/tags/$TAG")"
-          if [[ -n "$remote_tag" ]]; then
-            echo "tag already exists: $TAG" >&2
-            exit 1
-          fi
-          args=("$TAG" "${archives[@]}" --target "$SHA" --title "LGCR $TAG" --generate-notes --notes "$NOTES")
+          # Create the ref atomically. A competing publisher claiming the tag
+          # during the build must stop this run before it uploads any packages.
+          gh api --method POST "repos/$GH_REPO/git/refs" --silent -f ref="refs/tags/$TAG" -f sha="$SHA"
+          args=("$TAG" "${archives[@]}" --verify-tag --title "LGCR $TAG" --generate-notes --notes "$NOTES")
           if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
           gh release create "${args[@]}"

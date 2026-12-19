@@ -303,10 +303,27 @@ Buffer::~Buffer() {
 }
 
 void Buffer::allocate(Device &dev, VkDeviceSize bytes, Memory kind) {
-    const bool host = kind == Memory::Staging || kind == Memory::Table;
-    const bool cached = kind == Memory::Staging;
     if (size >= bytes) return;
     if (owner) throw std::runtime_error("cannot resize an active GPU allocation");
+
+    // Slots survive a failed frame. Let a temporary own each successful
+    // allocation until the entire buffer is ready for the next submission.
+    Buffer next;
+    next.acquire(dev, bytes, kind);
+    std::swap(owner, next.owner);
+    std::swap(buffer, next.buffer);
+    std::swap(memory, next.memory);
+    std::swap(address, next.address);
+    std::swap(size, next.size);
+    std::swap(mapped, next.mapped);
+#ifdef LGCR_GPU_IO
+    std::swap(pooled, next.pooled);
+#endif
+}
+
+void Buffer::acquire(Device &dev, VkDeviceSize bytes, Memory kind) {
+    const bool host = kind == Memory::Staging || kind == Memory::Table;
+    const bool cached = kind == Memory::Staging;
     owner = &dev;
     const VkMemoryPropertyFlags required = host ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
@@ -320,6 +337,8 @@ void Buffer::allocate(Device &dev, VkDeviceSize bytes, Memory kind) {
         char error[512]{};
         pooled = dev.vs->createGPUBuffer(dev.core, bytes, usage, required, preferred, &info, error, sizeof(error));
         if (!pooled) throw std::runtime_error(error);
+        if (!info.buffer || !info.address || (host && !info.mapped))
+            throw std::runtime_error("invalid Vulkan buffer returned by the core");
         buffer = info.buffer;
         mapped = info.mapped;
         address = info.address;
@@ -337,7 +356,11 @@ void Buffer::allocate(Device &dev, VkDeviceSize bytes, Memory kind) {
         info.queueFamilyIndexCount = 2;
         info.pQueueFamilyIndices = families;
     }
-    check(dev.CreateBuffer(dev.device, &info, nullptr, &buffer), "vkCreateBuffer");
+    // Vulkan output handles may be undefined on error. Only retain valid
+    // handles for destruction if a later step fails.
+    VkBuffer created{};
+    check(dev.CreateBuffer(dev.device, &info, nullptr, &created), "vkCreateBuffer");
+    buffer = created;
     VkMemoryRequirements request{};
     dev.GetBufferMemoryRequirements(dev.device, buffer, &request);
     uint32_t type = UINT32_MAX;
@@ -378,21 +401,27 @@ void Buffer::allocate(Device &dev, VkDeviceSize bytes, Memory kind) {
     alloc.pNext = &flags;
     alloc.allocationSize = request.size;
     alloc.memoryTypeIndex = type;
-    auto result = dev.AllocateMemory(dev.device, &alloc, nullptr, &memory);
+    VkDeviceMemory allocated{};
+    auto result = dev.AllocateMemory(dev.device, &alloc, nullptr, &allocated);
     if (result != VK_SUCCESS && type != fallback) {
         cpuVisible = false;
         alloc.memoryTypeIndex = fallback;
-        result = dev.AllocateMemory(dev.device, &alloc, nullptr, &memory);
+        result = dev.AllocateMemory(dev.device, &alloc, nullptr, &allocated);
     }
     check(result, "vkAllocateMemory");
+    memory = allocated;
     check(dev.BindBufferMemory(dev.device, buffer, memory, 0), "vkBindBufferMemory");
-    if (host) check(dev.MapMemory(dev.device, memory, 0, bytes, 0, &mapped), "vkMapMemory");
-    if (cpuVisible && dev.MapMemory(dev.device, memory, 0, bytes, 0, &mapped) != VK_SUCCESS)
-        mapped = nullptr;
+    if (host || cpuVisible) {
+        void *ptr{};
+        const auto status = dev.MapMemory(dev.device, memory, 0, bytes, 0, &ptr);
+        if (host) check(status, "vkMapMemory");
+        if (status == VK_SUCCESS) mapped = ptr;
+    }
     VkBufferDeviceAddressInfo addressInfo{};
     addressInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
     addressInfo.buffer = buffer;
     address = dev.GetBufferDeviceAddress(dev.device, &addressInfo);
+    if (!address) throw std::runtime_error("missing Vulkan buffer address");
     size = bytes;
 }
 

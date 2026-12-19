@@ -34,7 +34,7 @@ class ClassicIO {
     // A temporal window may upload several frames or none, but downloads
     // exactly once. Accumulate the mask until that final call.
     unsigned prepare(VSCore *core, const VSAPI *api, const VSFrame *src, VSFrame *dst,
-                     unsigned mask = 0) {
+                     unsigned mask = 0, bool cached = false) {
         if (!pages.available(core, api)) return 0;
         if (src) {
             for (int k = 0; k < 3; ++k)
@@ -45,7 +45,7 @@ class ClassicIO {
             api->getWritePtr(dst, k); // Resolve copy-on-write before querying the block.
             if (pages.get(dst, k)) mask |= 1u << (k + 2);
         }
-        pages.count(mask);
+        pages.count(mask, cached);
         return mask;
     }
 };

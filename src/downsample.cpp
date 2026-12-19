@@ -1106,8 +1106,7 @@ void VS_CC downsampleCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
         return;
     }
 
-    const char *kernelName = vsapi->mapGetData(in, "kernel", 0, &err);
-    const std::string kernel = err ? "spline36" : kernelName;
+    const auto kernel = stringOption(in, vsapi, "kernel", "spline36");
     if (kernel == "spline36")
         d->kernel = DownsampleKernel::Spline36;
     else if (kernel == "lanczos3")
@@ -1126,8 +1125,7 @@ void VS_CC downsampleCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
         return;
     }
 
-    const char *locationName = vsapi->mapGetData(in, "loc", 0, &err);
-    const std::string location = err ? "left" : locationName;
+    const auto location = stringOption(in, vsapi, "loc", "left");
     if (location == "left") {
         d->shiftX = -0.5f; d->shiftY = 0.0f; d->chromaLocation = 0;
     } else if (location == "center") {

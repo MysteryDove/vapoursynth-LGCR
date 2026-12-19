@@ -33,6 +33,15 @@
 
 namespace lgcr {
 
+// VS data properties are byte strings. Compare the entire option, including
+// any embedded NUL, so a valid prefix cannot hide an invalid suffix.
+inline std::string stringOption(const VSMap *in, const VSAPI *api, const char *key, const char *fallback) {
+    int error;
+    const char *value = api->mapGetData(in, key, 0, &error);
+    if (error) return fallback;
+    return std::string(value, api->mapGetDataSize(in, key, 0, nullptr));
+}
+
 struct GeometryCache;
 std::shared_ptr<GeometryCache> makeGeometryCache();
 class FrameWorkspacePool;
@@ -49,10 +58,12 @@ enum class DownsampleKernel { Spline36, Lanczos3, Binomial };
 // Jinc is radially symmetric and evaluated through a 1D profile LUT.
 inline bool kernelIsRadial(Kernel k) { return k == Kernel::Jinc; }
 
+inline constexpr double pi = 3.14159265358979323846;
+
 inline double sinc(double x) {
     if (std::fabs(x) < 1e-8)
         return 1.0;
-    x *= M_PI;
+    x *= pi;
     return std::sin(x) / x;
 }
 
@@ -100,7 +111,7 @@ inline double jincWindowed(double x, double taps) {
         return 0.0;
     if (x < 1e-8)
         return sinc(x / taps);
-    const double z = M_PI * x;
+    const double z = pi * x;
 #ifdef __APPLE__
     // Apple's libc++ lacks the C++17 special functions. Darwin's libm
     // provides the same order-one Bessel function directly.
@@ -140,6 +151,7 @@ struct VulkanBackend;
 struct LGCRData {
     std::shared_ptr<CudaV4> cudaV4;
     std::shared_ptr<VulkanBackend> vulkan;
+    bool cudaRequested = false; // Keep fallback diagnostics when no CUDA image can be loaded.
     bool resident = false;
     VSNode *node = nullptr;
     const VSVideoInfo *viIn = nullptr;
@@ -697,7 +709,7 @@ VSMap *spatialProps(VSFrame *dst, const VSAPI *api);
 BPEstimate initialModel(const LGCRData &d, const VSFrame *frame, const VSAPI *api);
 void applyFrameChromaSiting(LGCRData &d, const VSVideoFormat *fmt, const VSFrame *frame, const VSAPI *api);
 #if LGCR_ENABLE_CUDA
-std::shared_ptr<CudaV4> makeCudaV4();
+const char *setupCudaV4(LGCRData &d);
 bool reconstructCuda(const LGCRData &d, const VSFrame *src, VSFrame *dst, const VSAPI *api,
                      VSCore *core, BPEstimate &model, bool &async, unsigned char *packed444 = nullptr);
 void writeCudaProps(VSFrame *dst, const LGCRData &d, const BPEstimate &model, bool async, const VSAPI *api);

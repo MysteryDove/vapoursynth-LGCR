@@ -15,7 +15,7 @@ core = vs.core
 core.num_threads = 4
 core.max_cache_size = 96
 core.std.LoadPlugin(os.environ['LGCR_PLUGIN'])
-fmt = core.query_video_format(vs.YUV, vs.INTEGER, 16, 1, 1)
+fmt = core.query_video_format(vs.ColorFamily.YUV, vs.SampleType.INTEGER, 16, 1, 1)
 clip = core.std.BlankClip(format=fmt, width=args.width, height=360, length=64)
 
 

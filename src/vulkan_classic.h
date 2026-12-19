@@ -185,8 +185,8 @@ class VulkanClassic {
         return registration.buffer;
     }
 
-    void count(unsigned mask) {
-        if (pages) pages->count(mask);
+    void count(unsigned mask, bool cached) {
+        if (pages) pages->count(mask, cached);
     }
 
     // Drain outstanding submissions before releasing imports or the device.

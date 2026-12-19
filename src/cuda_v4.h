@@ -52,5 +52,6 @@ struct V4Job {
 constexpr int v4Planes = 42;
 constexpr int frontPlanes = 6;
 constexpr size_t statsBytes = 2u << 20;
+const char *checkCudaV4(int height, bool sparse);
 bool launchV4(void *stream, V4Job job, float *data);
 } // namespace lgcr

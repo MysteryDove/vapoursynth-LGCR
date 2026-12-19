@@ -492,6 +492,8 @@ def test_boundaries_and_invalid_parameters():
             valid, strength=strength), f"strength={strength}")
     expect_error(lambda: core.lgcr.Downsample(valid, kernel="lanczos"), "kernel")
     expect_error(lambda: core.lgcr.Downsample(valid, loc="middle"), "loc")
+    expect_error(lambda: core.lgcr.Downsample(valid, loc=b"left\x00other"), "loc")
+    expect_error(lambda: core.lgcr.Downsample(valid, kernel=b"spline36\x00other"), "kernel")
     print("Downsample boundary sizes and invalid parameters: OK")
 
 

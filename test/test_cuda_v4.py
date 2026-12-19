@@ -7,7 +7,7 @@ import vapoursynth as vs
 
 from evaluation.algo7_study import mixed
 from evaluation.common import SITING, downsample_plane
-from evaluation.run import CORE, make_420_clip
+from evaluation.run import PRESETS, CORE, make_420_clip
 
 CORE.std.LoadPlugin(os.environ["LGCR_PLUGIN"])
 CORE.num_threads = 4
@@ -44,7 +44,7 @@ def compare(ref, out):
             models = max(models, abs(out.props[prop] - ref.props[prop]))
     for p in (1, 2):
         error = np.abs(np.asarray(ref[p], dtype=float) - np.asarray(out[p]))
-        if ref.format.sample_type == vs.INTEGER:
+        if ref.format.sample_type == vs.SampleType.INTEGER:
             assert error.max() <= int(not hidden), (error.max(), ref.format)
         else:
             worst = max(worst, error.max())
@@ -71,7 +71,7 @@ for i, f in enumerate(pending):
 if not resident:
     # Host TRecon uses CUDA for both passes, with a CPU fallback if hidden.
     for algo in (7, 8):
-        for clip in (sequence, sequence.resize.Bilinear(format=vs.YUV420P16)):
+        for clip in (sequence, sequence.resize.Bilinear(format=PRESETS.YUV420P16)):
             ref = CORE.lgcr.TRecon(clip, algo=algo)
             gpu = CORE.lgcr.TRecon(clip, algo=algo, backend="cuda")
             work = [gpu.get_frame_async(i) for i in range(len(clip))]
@@ -107,8 +107,22 @@ if resident:
             assert np.array_equal(ref[p], result[p]), (i, p)
         assert ref.props["_LGCR_bp_cuda"] == result.props["_LGCR_bp_cuda"]
 
+    # Put a color step at the second BP launch. A cropped CPU reference
+    # covers the same boundary without allocating a tall CPU workspace.
+    tall = CORE.std.BlankClip(width=16, height=131064, length=1, format=PRESETS.YUV420P16,
+                              color=[32000, 40000, 26000])
+    tall = tall.std.AddBorders(bottom=32, color=[32000, 26000, 40000])
+    cfg = dict(algo=8, bp=1, bpkernel="area")
+    ref = CORE.lgcr.Recon(tall.std.Crop(top=130944), **cfg).get_frame(0)
+    result = render(tall, cfg).get_frame(0)
+    assert result.props["_LGCR_cuda_pipeline"] == 1
+    for p in (1, 2):
+        error = np.asarray(ref[p])[-48:].astype(int) - np.asarray(result[p])[-48:]
+        assert np.abs(error).max() <= 1, (p, np.abs(error).max())
+
 for bits in (8, 10, 12, 14, 16, 32):
-    fmt = CORE.query_video_format(vs.YUV, vs.FLOAT if bits == 32 else vs.INTEGER, bits, 1, 1)
+    sample_type = vs.SampleType.FLOAT if bits == 32 else vs.SampleType.INTEGER
+    fmt = CORE.query_video_format(vs.ColorFamily.YUV, sample_type, bits, 1, 1)
     for w, h in ((2, 2), (18, 10), (62, 66), (126, 94), (402, 226)):
         clip = clips[0].resize.Bilinear(width=w, height=h, format=fmt)
         compare(CORE.lgcr.Recon(clip, **opts).get_frame(0), render(clip, opts).get_frame(0))
@@ -117,7 +131,7 @@ for bits in (8, 10, 12, 14, 16, 32):
 # sample values changing when the adaptive input banks are reused. Include
 # arbitrary integer formats which zimg cannot produce via resize.
 for bits in range(8, 17):
-    fmt = CORE.query_video_format(vs.YUV, vs.INTEGER, bits, 1, 1)
+    fmt = CORE.query_video_format(vs.ColorFamily.YUV, vs.SampleType.INTEGER, bits, 1, 1)
     blank = CORE.std.BlankClip(width=258, height=130, format=fmt, length=12)
 
     def fill_integer(n, f, bits=bits):
@@ -134,7 +148,7 @@ for bits in range(8, 17):
     expected = CORE.lgcr.Recon(src, **opts)
     explicit = render(src, opts)
     default = render(src, {})
-    assert default.format.id == CORE.query_video_format(vs.YUV, vs.INTEGER, bits, 0, 0).id
+    assert default.format.id == CORE.query_video_format(vs.ColorFamily.YUV, vs.SampleType.INTEGER, bits, 0, 0).id
     pending = [default.get_frame_async(n) for n in range(len(src))]
     for n in reversed(range(len(src))):
         actual = pending[n].result()
@@ -165,7 +179,7 @@ def bright(s):
 
 shifted = downsample_plane(.33 * (bright(.35) - bright(-.35)), "area", "left")
 tip = make_420_clip(short, shifted + base, shifted - base, "left")
-for clip in (stripe, extended, tip, tip.resize.Bilinear(format=vs.YUV420P16, dither_type="none")):
+for clip in (stripe, extended, tip, tip.resize.Bilinear(format=PRESETS.YUV420P16, dither_type="none")):
     for cfg in (dict(algo=8), dict(algo=8, bp=0), dict(fringebp=True),
                 dict(algo=8, bm=True, sparse=False)):
         ref = CORE.lgcr.Recon(clip, **cfg).get_frame(0)
@@ -181,7 +195,7 @@ for cfg in (dict(algo=8), dict(algo=8, bp=0), dict(algo=8, bpkernel="area")):
 # Move the highlight across tile boundaries and then remove it. Sparse
 # smoothing and the integer fringe mask share storage. A stale tag would
 # desaturate the next frame even though its luma is completely flat.
-highlight = tip.resize.Bilinear(format=vs.YUV420P16, dither_type="none")
+highlight = tip.resize.Bilinear(format=PRESETS.YUV420P16, dither_type="none")
 background = [16384, 40000, 38000]
 flat = CORE.std.BlankClip(highlight, width=322, height=162, color=background, length=1)
 burst = []
@@ -199,7 +213,7 @@ for gain in (0, 1):
 # The fringe mask must survive both the BP and no-BP writes into that buffer.
 if not resident and not hidden:
     with patch.dict(os.environ, LGCR_CUDA_SLOTS="1"):
-        for fmt in (vs.YUV420P8, vs.YUV420P16):
+        for fmt in (PRESETS.YUV420P8, PRESETS.YUV420P16):
             clip = wide.resize.Bilinear(format=fmt, dither_type="none")
             for gain in (0., 1.):
                 cfg = dict(algo=8, bp=gain)
@@ -213,7 +227,7 @@ for w, h in ((8, 8), (12, 8), (32, 32), (130, 390)):
                         rng.normal(.08, .005, (h // 2, w // 2)).astype('f'),
                         rng.normal(-.06, .005, (h // 2, w // 2)).astype('f'), 'left')
     for bits in (16, 32):
-        clip = src if bits == 32 else src.resize.Bilinear(format=vs.YUV420P16, dither_type="none")
+        clip = src if bits == 32 else src.resize.Bilinear(format=PRESETS.YUV420P16, dither_type="none")
         for sparse in (0, 1):
             cfg = dict(opts, bm=True, sparse=sparse, bp=float(sparse))
             ref = CORE.lgcr.Recon(clip, **cfg).get_frame(0)

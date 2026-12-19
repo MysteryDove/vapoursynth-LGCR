@@ -163,16 +163,17 @@ __device__ __forceinline__ float2 projectTile(const float *src, int w, int n, in
 }
 
 __global__ void residual(BPLaunch b, const float *data, float *ru, float *rv, const float *model,
-                         const float *observed) {
+                         const float *observed, int firstRow) {
     const int w = b.width, h = b.height, n = w * h;
+    const int row = firstRow + blockIdx.y;
     // HR access spans [2*base-6,2*base+12] at most. All four
     // blocks in a group take the same branch, even at the bottom.
-    const int base = int(blockIdx.y) & ~3;
+    const int base = row & ~3;
     const bool tiled = base >= 4 && base + 7 <= h && (b.sy == 0.f || b.sy == -.5f || b.sy == .5f);
-    const int x0 = blockIdx.x * strip + (tiled ? int(blockIdx.y & 3) * 32 : 0);
+    const int x0 = blockIdx.x * strip + (tiled ? (row & 3) * 32 : 0);
     if (x0 >= w) return;
     const int x = x0 + (tiled ? int(threadIdx.x & 31) : int(threadIdx.x));
-    const int y = tiled ? base + int(threadIdx.x / 32) : int(blockIdx.y);
+    const int y = tiled ? base + int(threadIdx.x / 32) : row;
     const int p = y * w + x;
     __shared__ BPTile tile;
     if (model && model[2] <= 0) return;
@@ -244,10 +245,11 @@ template <class T> struct Output {
 };
 template <typename T, bool SparseFinish>
 __global__ void update(BPLaunch b, const float *data, const float *residuals, const float *model,
-                       const float *observed, Output<T> dst, const unsigned *marked, float *projected) {
+                       const float *observed, Output<T> dst, const unsigned *marked, float *projected,
+                       int firstRow) {
     const int lane = threadIdx.x & 31;
     const int first = int(blockIdx.x * blockDim.x + threadIdx.x) / 32 * pairsPerWarp;
-    const int w = b.width, h = b.height, n = w * h, j = blockIdx.y, plane = blockIdx.z;
+    const int w = b.width, h = b.height, n = w * h, j = firstRow + blockIdx.y, plane = blockIdx.z;
     if (first >= w) return;
     const int i = first + lane - 1, x = 2 * i, y = 2 * j;
     const bool output = lane > 0 && lane <= pairsPerWarp && i < w;

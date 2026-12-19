@@ -139,9 +139,10 @@ def reset_peak_rss():
 
 def make_source(core, case, length, static_cache=False, image=None, gpu_io=False, bits=32):
     width, height = case.width, case.height
-    fmt444 = core.query_video_format(vs.YUV, vs.FLOAT, 32, 0, 0)
+    fmt444 = core.query_video_format(vs.ColorFamily.YUV, vs.SampleType.FLOAT, 32, 0, 0)
+    sample_type = vs.SampleType.FLOAT if bits == 32 else vs.SampleType.INTEGER
     fmt = core.query_video_format(
-        vs.YUV, vs.FLOAT if bits == 32 else vs.INTEGER, bits, case.subsampling_w, case.subsampling_h)
+        vs.ColorFamily.YUV, sample_type, bits, case.subsampling_w, case.subsampling_h)
     blank = core.std.BlankClip(
         width=width, height=height, format=fmt444, length=length)
     if image:
@@ -651,6 +652,11 @@ def main():
         args.backend = "cuda" if args.gpu_io else "cpu"
     if args.gpu_io and args.backend == "cpu":
         parser.error("--gpu-io requires a GPU backend")
+    # The final download drains the resident compute stream. With independent
+    # CUDA slots it cannot fence the other streams. Round trips fence each frame.
+    if (args.backend == "cuda" and args.gpu_io and not args.gpu_roundtrip
+            and os.getenv("LGCR_CUDA_SLOTS") in ("2", "3")):
+        parser.error("resident CUDA timing requires one slot. Unset LGCR_CUDA_SLOTS or use --gpu-roundtrip")
     if args.source_mode == "fresh":
         if args.mode != "throughput":
             parser.error("--source-mode fresh requires throughput mode")

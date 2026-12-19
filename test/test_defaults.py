@@ -58,6 +58,9 @@ for options, message in [
     (dict(backend="auto"), "backend must be"),
     (dict(backend=""), "backend must be"),
     (dict(backend=b"cpu\x00cuda"), "backend must be"),
+    (dict(kernel=b"spline36\x00other"), "kernel must be"),
+    (dict(bpkernel=b"area\x00other"), "bpkernel must be"),
+    (dict(loc=b"left\x00other"), "loc must be"),
     *((dict(cuda=mode), "cuda") for mode in (0, 1, 2)),
 ]:
     try:

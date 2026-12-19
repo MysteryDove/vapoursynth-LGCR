@@ -6,6 +6,7 @@
 *.lib
 *.obj
 .lgcr-build-config
+.lgcr-baseline-ref
 test/test_pipeline
 test/test_pipeline_cuda
 

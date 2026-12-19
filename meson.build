@@ -102,7 +102,6 @@ endif
 common = [
     '-DLGCR_VERSION_MAJOR=' + version_major.to_string(),
     '-DLGCR_VERSION_MINOR=' + version_minor.to_string(),
-    '-D_USE_MATH_DEFINES',
 ]
 cuda = get_option('cuda')
 vulkan = get_option('vulkan')
@@ -291,6 +290,17 @@ if get_option('tests')
         )
         test(item, exe)
     endforeach
+    if vulkan
+        exe = executable(
+            'test_vulkan_buffer',
+            'test/test_vulkan_buffer.cpp',
+            objects: plugin.extract_objects('src/vulkan/device.cpp'),
+            include_directories: includes,
+            dependencies: [vsheaders] + gpu_deps,
+            cpp_args: common + ['-UNDEBUG'],
+        )
+        test('vulkan_buffer', exe)
+    endif
     # Reuse the exact plugin objects for a host-independent reconstruction.
     fixtures = []
     foreach target : [plugin, scalar]
