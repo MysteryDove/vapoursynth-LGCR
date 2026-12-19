@@ -295,7 +295,13 @@ struct VulkanBackend {
 
 std::shared_ptr<VulkanBackend> makeVulkanBackend(const LGCRData &d, VSCore *core,
                                                  const VSAPI *api, bool temporal) {
-    return std::make_shared<VulkanBackend>(d, core, api, temporal);
+    try {
+        return std::make_shared<VulkanBackend>(d, core, api, temporal);
+    } catch (const vk::HostUnavailable &e) {
+        const std::string message = std::string("LGCR: ") + e.what() + ". Using the CPU for host frames.";
+        api->logMessage(mtWarning, message.c_str(), core);
+        return {};
+    }
 }
 
 // Takes ownership of the center reference. The window owns its other taps.

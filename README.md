@@ -33,6 +33,8 @@ directory or load it with `core.std.LoadPlugin`.
 | macOS Apple Silicon | `liblgcr.dylib` | CPU (NEON) |
 
 Each archive contains one plugin. The default CPU path works without GPU drivers or SDKs.
+For host frames, a bundled GPU backend falls back to CPU if no compatible device is available.
+GPU-resident frames require a working GPU backend.
 
 ```python
 from vapoursynth import core

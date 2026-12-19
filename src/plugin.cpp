@@ -1268,13 +1268,16 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
         try {
             if (fuse) {
                 vkTemporal = makeVulkanBackend(*d, core, vsapi, true);
-                if (!d->resident) {
+                if (vkTemporal && !d->resident) {
                     createTemporalFilter(out, d->node, *d, profilingEnabled(), core, vsapi, {},
                                          std::move(vkTemporal));
                     return;
                 }
             }
-            d->vulkan = makeVulkanBackend(*d, core, vsapi, false);
+            // A host TRecon that found no device uses the CPU for both
+            // passes. Avoid probing the same unavailable driver twice.
+            if (!fuse || d->resident)
+                d->vulkan = makeVulkanBackend(*d, core, vsapi, false);
         } catch (const std::exception &e) {
             fail((std::string("LGCR Vulkan: ") + e.what()).c_str());
             return;

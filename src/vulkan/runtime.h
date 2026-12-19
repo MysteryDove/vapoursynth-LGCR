@@ -13,11 +13,18 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
 
 namespace lgcr::vk {
+
+// Only host device discovery may fall back to the CPU. Failures after
+// device selection and failures on core-owned frames must reach the caller.
+struct HostUnavailable : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 void check(VkResult result, const char *operation);
 

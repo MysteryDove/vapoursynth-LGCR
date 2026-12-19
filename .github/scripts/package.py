@@ -113,6 +113,9 @@ def main():
             raise RuntimeError(f"Expected R{version} and LGCR {version_string}, got {loaded}")
         for suite in ("defaults", "temporal"):
             run(sys.executable, f"test/test_{suite}.py", env=env)
+        if not MACOS:
+            backends = ["vulkan"] if ARM else ["vulkan", "cuda"]
+            run(sys.executable, "test/test_no_gpu.py", *backends, env=env)
 
     # Keep the examples available offline. Link the research material to
     # the matching source revision instead of bundling experiment reports.

@@ -95,7 +95,7 @@ void Device::openHost() {
     library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (library) load = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(library, "vkGetInstanceProcAddr"));
 #endif
-    if (!load) throw std::runtime_error("Vulkan loader unavailable");
+    if (!load) throw HostUnavailable("Vulkan loader unavailable");
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName = "LGCR";
@@ -103,7 +103,10 @@ void Device::openHost() {
     VkInstanceCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ci.pApplicationInfo = &app;
-    check(INSTANCE(CreateInstance)(&ci, nullptr, &instance), "vkCreateInstance");
+    const VkResult result = INSTANCE(CreateInstance)(&ci, nullptr, &instance);
+    if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
+        throw HostUnavailable("no compatible Vulkan driver");
+    check(result, "vkCreateInstance");
     destroyInstance = INSTANCE(DestroyInstance);
 
     const auto enumerate = INSTANCE(EnumeratePhysicalDevices);
@@ -145,8 +148,8 @@ void Device::openHost() {
         }
     }
     if (!physical)
-        throw std::runtime_error("Vulkan 1.2 compute with FP64, buffer addresses, 8/16-bit storage, "
-                                 "subgroup arithmetic, shuffle, ballot and 256 threads required");
+        throw HostUnavailable("Vulkan 1.2 compute with FP64, buffer addresses, 8/16-bit storage, "
+                              "subgroup arithmetic, shuffle, ballot and 256 threads required");
 
     const auto extensions = INSTANCE(EnumerateDeviceExtensionProperties);
     check(extensions(physical, nullptr, &count, nullptr), "device extensions");

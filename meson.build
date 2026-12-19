@@ -356,6 +356,10 @@ if get_option('tests')
             resident_env.prepend('PYTHONPATH', meson.project_source_root())
             resident_env.set('OPENBLAS_NUM_THREADS', '1')
         endif
+        if vulkan or cuda
+            backends = (vulkan ? ['vulkan'] : []) + (cuda ? ['cuda'] : [])
+            test('no_gpu', py, args: files('test/test_no_gpu.py') + backends, env: env, depends: plugin)
+        endif
         if vulkan
             test('vulkan', py, args: files('test/test_vulkan.py'), env: env, depends: plugin, timeout: 180)
             if get_option('gpu_io')
