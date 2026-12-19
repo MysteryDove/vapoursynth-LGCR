@@ -77,6 +77,8 @@ void testOwnedCopyMoveAndSwap() {
     other.fill(42.0f);
     moved.swapOwnedStorage(other);
     assert(moved.at(0, 0) == 42.0f && other.at(4, 6) == 34.0f);
+    assert(bilinear(other, 1.e20, -1.e20) == 4.f);
+    assert(bilinear(other, -1.e20, double(INT32_MAX)) == 30.f);
 }
 
 } // namespace

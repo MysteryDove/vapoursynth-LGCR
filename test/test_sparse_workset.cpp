@@ -23,6 +23,42 @@ ChromaAxis makeAxis(int outputs, int source) {
     return axis;
 }
 
+void testAreaCenters() {
+    Plane ramp(32, 24);
+    for (int y = 0; y < ramp.h; ++y)
+        for (int x = 0; x < ramp.w; ++x)
+            ramp.row(y)[x] = float(x + 32 * y);
+    for (double sx : {-0.5, 0.0})
+        for (double sy : {-0.5, 0.0, 0.5}) {
+            const Plane down = areaGuide(ramp, 16, 12, sx, sy, nullptr);
+            for (int y = 1; y < 11; ++y)
+                for (int x = 1; x < 15; ++x) {
+                    const double expected = 2*x + 0.5 + sx + 32*(2*y + 0.5 + sy);
+                    assert(std::abs(down.row(y)[x] - expected) < 1e-5);
+                }
+        }
+}
+
+void testRegionalReduction() {
+    Plane source(414, 206), tmp(207, 206), expected(207, 103), region(207, 103);
+    for (int y = 0; y < source.h; ++y)
+        for (int x = 0; x < source.w; ++x)
+            source.row(y)[x] = std::sin(0.31f*x + 0.81f*y);
+    const auto tx = buildWeights(source.w, tmp.w, Kernel::Lanczos, 3, 0, 3, -.5);
+    const auto ty = buildWeights(source.h, expected.h, Kernel::Lanczos, 3, 0, 3, 0);
+    resampleH(source, tmp, tx);
+    resampleV(tmp, expected, ty);
+    for (int left : {0, 94, 190}) {
+        const int right = std::min(left+100, 207);
+        tmp.fill(-100);
+        region.fill(-100);
+        resampleRegion(source, tmp, region, tx, ty, left, 46, right, 103);
+        for (int y = 46; y < 103; ++y)
+            for (int x = left; x < right; ++x)
+                assert(region.row(y)[x] == expected.row(y)[x]);
+    }
+}
+
 void testMaskAndSpans() {
     const int width = 8, height = 4, chromaWidth = 4, chromaHeight = 2;
     std::vector<uint8_t> mask(size_t(width) * height, 0);
@@ -35,6 +71,13 @@ void testMaskAndSpans() {
     const SparseWorkset workset = buildSparseWorkset(
         mask, width, height, width, height, ax, ay, chromaWidth, chromaHeight);
 
+    const SparseWorkset spansOnly = buildSparseWorkset(
+        mask, width, height, width, height, ax, ay, chromaWidth, chromaHeight, false);
+    assert(spansOnly.outputIndices.empty());
+    assert(spansOnly.activeOutputPixels == workset.activeOutputPixels);
+    assert(spansOnly.outputRowOffsets == workset.outputRowOffsets);
+    assert(spansOnly.chromaMask == workset.chromaMask);
+    assert(spansOnly.chromaRowOffsets == workset.chromaRowOffsets);
     assert(workset.activeOutputPixels == 6);
     assert(workset.outputSpans.size() == 2);
     assert(workset.outputSpans[0].begin == 1 && workset.outputSpans[0].end == 4);
@@ -171,6 +214,8 @@ void testScratchSizeClasses() {
 } // namespace
 
 int main() {
+    testAreaCenters();
+    testRegionalReduction();
     testMaskAndSpans();
     testTrustDilation();
     testFusedTrustSeed();

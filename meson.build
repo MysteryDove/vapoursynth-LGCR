@@ -1,0 +1,316 @@
+project(
+    'lgcr',
+    'cpp',
+    version: '2.1',
+    meson_version: '>=1.2.0',
+    default_options: [
+        'cpp_std=c++17',
+        'buildtype=release',
+        'b_ndebug=if-release',
+        'warning_level=2',
+    ],
+)
+
+cpp = meson.get_compiler('cpp')
+cpu = host_machine.cpu_family()
+simd = get_option('simd')
+if simd == 'auto'
+    simd = cpu == 'x86_64' ? 'avx2' : 'scalar'
+    if cpu == 'aarch64'
+        simd = 'neon'
+    endif
+endif
+if (simd == 'avx2' and cpu != 'x86_64') or (simd == 'neon' and cpu != 'aarch64')
+    error('Incompatible SIMD target for ' + cpu)
+endif
+simd_args = ['-DLGCR_SIMD=' + (simd == 'scalar' ? '0' : '1')]
+deps = []
+if simd != 'scalar'
+    hwy = dependency(
+        'libhwy',
+        version: '>=1.3.0',
+        required: false,
+        allow_fallback: false,
+    )
+    if hwy.found()
+        deps += hwy.partial_dependency(compile_args: true, includes: true)
+    else
+        deps += subproject('highway').get_variable('hwy_headers')
+    endif
+    if simd == 'avx2'
+        if cpp.get_argument_syntax() == 'msvc'
+            simd_args += ['/arch:AVX2']
+        else
+            simd_args += [
+                '-mavx2',
+                '-mfma',
+                '-mbmi',
+                '-mbmi2',
+                '-mf16c',
+                '-DHWY_DISABLE_PCLMUL_AES',
+            ]
+        endif
+    endif
+endif
+vsdir = get_option('vsinclude')
+if vsdir == ''
+    vs = dependency('vapoursynth', required: false)
+    if vs.found()
+        vsheaders = vs.partial_dependency(includes: true, compile_args: true)
+    else
+        pyvs = find_program('python3', native: true)
+        vsdir = run_command(
+            pyvs,
+            '-c',
+            'import pathlib,vapoursynth; print(pathlib.Path(vapoursynth.__file__).parent / "include")',
+            check: true,
+        ).stdout().strip()
+    endif
+endif
+if vsdir != ''
+    vsheaders = declare_dependency(
+        include_directories: include_directories(vsdir),
+    )
+endif
+includes = include_directories('src')
+src = files(
+    'src/pipeline.cpp',
+    'src/cuda_backend.cpp',
+    'src/cuda_v4.cpp',
+    'src/workspace.cpp',
+    'src/maps.cpp',
+    'src/kernels.cpp',
+    'src/recon.cpp',
+    'src/algos.cpp',
+    'src/algo7.cpp',
+    'src/degradation.cpp',
+    'src/bm.cpp',
+    'src/downsample.cpp',
+    'src/temporal.cpp',
+    'src/plugin.cpp',
+)
+version_parts = meson.project_version().split('.')
+common = [
+    '-DLGCR_VERSION_MAJOR=' + version_parts[0],
+    '-DLGCR_VERSION_MINOR=' + version_parts[1],
+    '-D_USE_MATH_DEFINES',
+]
+cuda = get_option('cuda')
+if get_option('gpu_io')
+    if not cuda
+        error('gpu_io requires -Dcuda=true')
+    endif
+    common += ['-DVS_USE_API_43', '-DLGCR_GPU_IO']
+endif
+gpu_src = []
+gpu_deps = []
+if cuda
+    if host_machine.system() != 'linux' or meson.is_cross_build()
+        error('The CUDA integration currently requires a native Linux build')
+    endif
+    root = get_option('toolkit_root')
+    nvcc = find_program(root / 'bin/nvcc', native: true)
+    gpu_deps += [
+        cpp.find_library('cudart', dirs: root / 'lib64'),
+        cpp.find_library('dl'),
+        declare_dependency(
+            include_directories: include_directories(root / 'include'),
+        ),
+    ]
+    cuda_compile = [
+        nvcc,
+        '-O3',
+        '-std=c++17',
+        '--expt-relaxed-constexpr',
+        '-Xcompiler=-fPIC',
+        '-arch=' + get_option('gpu_arch'),
+        '-c',
+        '@INPUT@',
+        '-o',
+        '@OUTPUT@',
+    ]
+    gpu_src += files('src/cuda_temporal.cpp')
+    gpu_src += custom_target(
+        'cuda-bp',
+        input: 'src/cuda_bp.cu',
+        output: 'cuda_bp.o',
+        depend_files: files('src/cuda_bp.h', 'src/bp_gain.h', 'src/fit.h', 'src/cuda_v4.h', 'src/cuda_v4.cuh',
+                            'src/cuda_bm.cuh', 'src/fringe_common.h', 'src/fringe_direction.h',
+                            'src/fringe_field.h', 'src/fringe_residual.h', 'src/cuda_moments.cuh',
+                            'src/degradation.h', 'src/cuda_estimate.cuh', 'src/cuda_temporal.h',
+                            'src/cuda_motion.cuh', 'src/cuda_fusion.cuh'),
+        command: cuda_compile,
+    )
+endif
+plugin = shared_module(
+    'lgcr',
+    src,
+    gpu_src,
+    dependencies: [vsheaders] + deps + gpu_deps,
+    cpp_args: common + simd_args + ['-DLGCR_ENABLE_CUDA=' + (
+        cuda ? '1' : '0'
+    )],
+    install: true,
+    install_dir: get_option('libdir') / 'vapoursynth',
+)
+summary({'SIMD': simd, 'CUDA': cuda})
+if get_option('tests')
+    scalar = shared_module(
+        'lgcr_scalar',
+        src,
+        dependencies: vsheaders,
+        cpp_args: common + [
+            '-DLGCR_SIMD=0',
+            '-DLGCR_ENABLE_CUDA=0',
+            '-DLGCR_SUFFIX="_scalar"',
+        ],
+    )
+    foreach item : ['pipeline', 'plane', 'sparse_workset']
+        sources = ['test/test_' + item + '.cpp']
+        if item == 'pipeline'
+            sources += ['src/pipeline.cpp', 'src/cuda_backend.cpp']
+        elif item == 'sparse_workset'
+            sources += ['src/maps.cpp', 'src/kernels.cpp', 'src/workspace.cpp']
+        endif
+        exe = executable(
+            'test_' + item,
+            sources,
+            include_directories: includes,
+            dependencies: [vsheaders] + deps,
+            cpp_args: simd_args + ['-DLGCR_ENABLE_CUDA=0', '-UNDEBUG'],
+        )
+        test(item, exe)
+    endforeach
+    # Reuse the exact plugin objects for a host-independent reconstruction.
+    fixtures = []
+    foreach target : [plugin, scalar]
+        is_ref = target == scalar
+        name = is_ref ? 'v4_scalar' : 'v4'
+        objects = target.extract_objects(
+            'src/pipeline.cpp',
+            'src/workspace.cpp',
+            'src/maps.cpp',
+            'src/kernels.cpp',
+            'src/recon.cpp',
+            'src/algos.cpp',
+            'src/algo7.cpp',
+            'src/degradation.cpp',
+        )
+        exe = executable(
+            'test_' + name,
+            'test/test_v4.cpp',
+            objects: objects,
+            include_directories: includes,
+            dependencies: [vsheaders] + deps,
+            cpp_args: is_ref ? ['-DLGCR_SIMD=0'] : simd_args,
+        )
+        fixtures += exe
+        test(name, exe)
+    endforeach
+    if not meson.is_cross_build()
+        py = find_program('python3')
+        env = environment()
+        fallback_env = environment()
+        foreach test_env : [env, fallback_env]
+            test_env.set('LGCR_PLUGIN', plugin.full_path())
+            test_env.set('LGCR_PLUGIN_SCALAR', scalar.full_path())
+            test_env.prepend('PYTHONPATH', meson.project_source_root())
+            test_env.set('OPENBLAS_NUM_THREADS', '1')
+            # Python loads the plugin after libstdc++. ASan must interpose
+            # the host's allocations from process startup.
+            if host_machine.system() == 'linux' and cpp.get_id() == 'gcc' and get_option(
+                'b_sanitize',
+            ).contains(
+                'address',
+            )
+                asan = run_command(
+                    cpp,
+                    '-print-file-name=libasan.so',
+                    check: true,
+                ).stdout().strip()
+                test_env.prepend('LD_PRELOAD', asan)
+                test_env.set('ASAN_OPTIONS', 'detect_leaks=0')
+                test_env.set('UBSAN_OPTIONS', 'halt_on_error=1')
+            endif
+        endforeach
+        if host_machine.system() != 'windows'
+            test('compare_v4', py, args: files('test/compare_v4.py') + fixtures)
+        endif
+        if cuda
+            moments_obj = custom_target(
+                'cuda-moments-test-object',
+                input: 'test/test_cuda_moments.cu',
+                output: 'test_cuda_moments.o',
+                depend_files: files('src/cuda_moments.cuh'),
+                command: cuda_compile,
+            )
+            moments = executable(
+                'test_cuda_moments',
+                moments_obj,
+                dependencies: gpu_deps,
+                link_language: 'cpp',
+            )
+            test('cuda_moments', moments)
+            test(
+                'cuda_bp',
+                py,
+                args: files('test/test_cuda_bp.py'),
+                env: env,
+                depends: plugin,
+                timeout: 180,
+            )
+            test('cuda_v4', py, args: files('test/test_cuda_v4.py'), env: env, depends: plugin, timeout: 180)
+            test('cuda_temporal', py, args: files('test/test_cuda_temporal.py'), env: env, depends: plugin, timeout: 180)
+            if get_option('gpu_io')
+                resident_env = environment()
+                resident_env.set('LGCR_PLUGIN', plugin.full_path())
+                resident_env.set('LGCR_TEST_GPU_IO', '1')
+                resident_env.prepend('PYTHONPATH', meson.project_source_root())
+                test('cuda_resident', py, args: files('test/test_cuda_v4.py'), env: resident_env, depends: plugin, timeout: 180)
+                test('cuda_temporal_resident', py, args: files('test/test_cuda_temporal.py'), env: resident_env, depends: plugin, timeout: 180)
+                test(
+                    'cuda_readers',
+                    py,
+                    args: files('test/test_cuda_readers.py'),
+                    env: resident_env,
+                    depends: plugin,
+                    timeout: 180,
+                )
+            endif
+            fallback_env.set('CUDA_VISIBLE_DEVICES', '')
+            test('cuda_temporal_fallback', py, args: files('test/test_cuda_temporal.py'), env: fallback_env, depends: plugin, timeout: 180)
+            test('cuda_v4_fallback', py, args: files('test/test_cuda_v4.py'), env: fallback_env, depends: plugin, timeout: 180)
+            test(
+                'cuda_bp_fallback',
+                py,
+                args: files('test/test_cuda_bp.py'),
+                env: fallback_env,
+                depends: plugin,
+                timeout: 180,
+            )
+        endif
+        foreach suite : [
+            'lgcr',
+            'algo6',
+            'algo7',
+            'defaults',
+            'bm',
+            'backend_matrix',
+            'concurrency',
+            'downsample',
+            'sharpen',
+            'temporal',
+            'regressions',
+            'plane_sharing',
+        ]
+            test(
+                suite,
+                py,
+                args: files('test/test_' + suite + '.py'),
+                env: env,
+                depends: [plugin, scalar],
+                timeout: 180,
+            )
+        endforeach
+    endif
+endif

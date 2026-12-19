@@ -240,7 +240,7 @@ def run_trecon_cases():
         src420 = degrade(gt)
         fgt = gt.get_frame(1)
         row = {}
-        for tag, node in (("plain", core.lgcr.Recon(src420, strength=0.0)),
+        for tag, node in (("plain", core.lgcr.Recon(src420, algo=2, strength=0.0)),
                           ("algo2", core.lgcr.Recon(src420, strength=0.8, algo=2)),
                           ("trecon", core.lgcr.TRecon(src420, strength=0.8, trad=1))):
             f = node.get_frame(1)

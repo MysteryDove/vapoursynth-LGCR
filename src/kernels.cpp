@@ -1,4 +1,5 @@
 #include "lgcr.h"
+#include "half_rate.h"
 
 namespace lgcr {
 
@@ -169,19 +170,45 @@ WeightTable buildWeights(int srcN, int dstN, Kernel k, double kp1, double kp2,
 namespace {
 
 template <class Backend, int Taps>
-void resampleHFixed(const Plane &src, Plane &dst, const WeightTable &t) {
-    for (int y = 0; y < src.h; ++y) {
+void resampleHFixed(const Plane &src, Plane &dst, const WeightTable &t,
+                    int left = 0, int top = 0, int right = -1, int bottom = -1) {
+    if (right < 0) right = t.n;
+    if (bottom < 0) bottom = src.h;
+#if LGCR_SIMD
+    int begin = left, end = left;
+    if constexpr (Taps == 0) {
+        if (src.w == 2LL * t.n && (t.sup == 12 || t.sup == 13 || t.sup == 18)) {
+            const HalfRateRange range(t, src.w, left, right);
+            begin = range.begin;
+            end = range.end;
+        }
+    }
+#endif
+    for (int y = top; y < bottom; ++y) {
         const float *srcRow = src.row(y);
         float *dstRow = dst.row(y);
-        int x = 0;
-        for (; x < t.n; ++x) {
+        int x = left;
+        for (; x < right; ++x) {
+#if LGCR_SIMD
+            if constexpr (Taps == 0) {
+                if (x == begin && begin < end) {
+                    const auto *w = t.w.data() + size_t(begin) * t.sup;
+                    const auto *s = srcRow + t.start[begin];
+                    if (t.sup == 12) horizontalHalfRate<12>(s, dstRow + x, end - begin, w);
+                    else if (t.sup == 13) horizontalHalfRate<13>(s, dstRow + x, end - begin, w);
+                    else horizontalHalfRate<18>(s, dstRow + x, end - begin, w);
+                    x = end - 1;
+                    continue;
+                }
+            }
+#endif
             const float *wp = &t.w[size_t(x) * t.sup];
             const int s = t.start[x];
             if (s >= 0 && s + t.sup <= src.w) {
                 double acc = 0.0;
                 int j = 0;
-#ifdef __AVX2__
-                if constexpr (Backend::lanes == 8 && (Taps == 0 || Taps >= 8)) {
+#if LGCR_SIMD
+                if constexpr (Backend::lanes > 1 && (Taps == 0 || Taps >= Backend::lanes)) {
                     typename Backend::Vec vAcc = Backend::zero();
                     const int count = Taps ? Taps : t.sup;
                     for (; j + Backend::lanes <= count; j += Backend::lanes)
@@ -206,15 +233,35 @@ void resampleHFixed(const Plane &src, Plane &dst, const WeightTable &t) {
 }
 
 template <class Backend, int Taps>
-void resampleVFixed(const Plane &src, Plane &dst, const WeightTable &t) {
-    for (int y = 0; y < t.n; ++y) {
+void resampleVFixed(const Plane &src, Plane &dst, const WeightTable &t,
+                    int left = 0, int top = 0, int right = -1, int bottom = -1) {
+    if (right < 0) right = src.w;
+    if (bottom < 0) bottom = t.n;
+    for (int y = top; y < bottom; ++y) {
         const float *wp = &t.w[size_t(y) * t.sup];
         const int s = t.start[y];
         float *dstRow = dst.row(y);
-        int x = 0;
-#ifdef __AVX2__
-        if constexpr (Backend::lanes == 8) {
-            for (; x + Backend::lanes <= src.w; x += Backend::lanes) {
+        int x = left;
+#if LGCR_SIMD
+        if constexpr (Backend::lanes > 1) {
+            if constexpr (Taps == 0) {
+                if (t.sup == 12 || t.sup == 13 || t.sup == 18) {
+                    const float *rows[18];
+                    for (int k = 0; k < t.sup; ++k)
+                        rows[k] = src.row(std::clamp(s + k, 0, src.h - 1));
+                    for (; x <= right - 2 * kLanes; x += 2*kLanes) {
+                        auto a = hn::Zero(df), b = a;
+                        for (int k = 0; k < t.sup; ++k) {
+                            const auto w = hn::Set(df, wp[k]);
+                            a = hn::MulAdd(w, hn::LoadU(df, rows[k] + x), a);
+                            b = hn::MulAdd(w, hn::LoadU(df, rows[k] + x + kLanes), b);
+                        }
+                        hn::StoreU(a, df, dstRow + x);
+                        hn::StoreU(b, df, dstRow + x + kLanes);
+                    }
+                }
+            }
+            for (; x + Backend::lanes <= right; x += Backend::lanes) {
                 typename Backend::Vec vAcc = Backend::zero();
                 const int count = Taps ? Taps : t.sup;
                 for (int j = 0; j < count; ++j) {
@@ -226,7 +273,7 @@ void resampleVFixed(const Plane &src, Plane &dst, const WeightTable &t) {
             }
         }
 #endif
-        for (; x < src.w; ++x) {
+        for (; x < right; ++x) {
             double acc = 0.0;
             const int count = Taps ? Taps : t.sup;
             for (int j = 0; j < count; ++j)
@@ -271,6 +318,18 @@ void resampleV(const Plane &src, Plane &dst, const WeightTable &t) {
 }
 
 
+void resampleRegion(const Plane &src, Plane &tmp, Plane &dst, const WeightTable &tx,
+                    const WeightTable &ty, int left, int top, int right, int bottom) {
+    // Monotone reduction tables. Preserve the full-width SIMD tail boundary.
+    constexpr int lanes = NativeBackend::lanes;
+    left -= left % lanes;
+    right = std::min(tmp.w, (right + lanes - 1) / lanes * lanes);
+    const int first = std::clamp(ty.start[top], 0, src.h - 1);
+    const int last = std::clamp(ty.start[bottom - 1] + ty.sup, 1, src.h);
+    resampleHFixed<NativeBackend, 0>(src, tmp, tx, left, first, right, last);
+    resampleVFixed<NativeBackend, 0>(tmp, dst, ty, left, top, right, bottom);
+}
+
 // Full 2D resample with a radially symmetric kernel (jinc). Non-separable by
 // nature; used for the luma plane when kernel=jinc.
 void resampleRadial(const Plane &src, Plane &dst, const LGCRData &d) {
@@ -297,27 +356,30 @@ void resampleRadial(const Plane &src, Plane &dst, const LGCRData &d) {
                 const float *srcRow = src.row(ty);
                 int i = 0;
                 if (x0 >= 0 && x0 + sup <= src.w) {
-#ifdef __AVX2__
-                    __m256 vAcc = _mm256_setzero_ps();
-                    __m256 vSum = _mm256_setzero_ps();
-                    const __m256 vDy = _mm256_set1_ps(dy);
-                    const __m256 vStep = _mm256_set1_ps(invW);
-                    const __m256 vLutS = _mm256_set1_ps(d.lutScale);
-                    const __m256 vDx0 = _mm256_fmadd_ps(
-                        _mm256_setr_ps(0, 1, 2, 3, 4, 5, 6, 7), vStep,
-                        _mm256_set1_ps(float((x0 - cx) * invW)));
-                    for (; i + 8 <= sup; i += 8) {
-                        const __m256 vDx = _mm256_add_ps(vDx0, _mm256_set1_ps(float(i) * invW));
-                        const __m256 r2 = _mm256_fmadd_ps(vDx, vDx, _mm256_mul_ps(vDy, vDy));
-                        const __m256 idx = _mm256_mul_ps(_mm256_sqrt_ps(r2), vLutS);
-                        const __m256 w = lutLookup8(lut, n, idx);
-                        const __m256 vC = _mm256_loadu_ps(srcRow + x0 + i);
-                        vAcc = _mm256_fmadd_ps(w, vC, vAcc);
-                        vSum = _mm256_add_ps(vSum, w);
+#if LGCR_SIMD
+                    FloatVec vAcc = hn::Zero(df);
+                    FloatVec vSum = hn::Zero(df);
+                    const FloatVec vDy = hn::Set(df, dy);
+                    const FloatVec vStep = hn::Set(df, invW);
+                    const FloatVec vLutS = hn::Set(df, d.lutScale);
+                    const FloatVec vDx0 =
+                        hn::MulAdd(hn::Iota(df, 0.f), vStep, hn::Set(df, float((x0 - cx) * invW)));
+                    for (; i + kLanes <= sup; i += kLanes) {
+                        const FloatVec vDx = hn::Add(vDx0, hn::Set(df, float(i) * invW));
+                        const FloatVec r2 = hn::MulAdd(vDx, vDx, hn::Mul(vDy, vDy));
+                        const FloatVec idx = hn::Mul(hn::Sqrt(r2), vLutS);
+                        const FloatVec w = lutLookupVec(lut, n, idx);
+                        const FloatVec vC = hn::LoadU(df, srcRow + x0 + i);
+                        vAcc = hn::MulAdd(w, vC, vAcc);
+                        vSum = hn::Add(vSum, w);
                     }
-                    alignas(32) float buf[8];
-                    _mm256_store_ps(buf, vAcc); for (int q = 0; q < 8; ++q) acc += buf[q];
-                    _mm256_store_ps(buf, vSum); for (int q = 0; q < 8; ++q) wsum += buf[q];
+                    alignas(32) float buf[kLanes];
+                    hn::StoreU(vAcc, df, buf);
+                    for (int q = 0; q < kLanes; ++q)
+                        acc += buf[q];
+                    hn::StoreU(vSum, df, buf);
+                    for (int q = 0; q < kLanes; ++q)
+                        wsum += buf[q];
 #endif
                 }
                 for (; i < sup; ++i) {

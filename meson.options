@@ -1,0 +1,27 @@
+option(
+    'simd',
+    type: 'combo',
+    choices: ['auto', 'scalar', 'avx2', 'neon'],
+    value: 'auto',
+)
+option(
+    'vsinclude',
+    type: 'string',
+    value: '',
+    description: 'Directory containing VapourSynth4.h',
+)
+option(
+    'cuda',
+    type: 'boolean',
+    value: false,
+    description: 'Build the CUDA reconstruction backend',
+)
+option('toolkit_root', type: 'string', value: '/usr/local/cuda')
+option(
+    'gpu_arch',
+    type: 'string',
+    value: 'native',
+    description: 'nvcc -arch value',
+)
+option('tests', type: 'boolean', value: true)
+option('gpu_io', type: 'boolean', value: false, description: 'Linux VS 4.3 Vulkan/CUDA frame interop')

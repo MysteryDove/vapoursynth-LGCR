@@ -1,71 +1,18 @@
 #include "lgcr.h"
+#include "tensor_simd.h"
+#include "window.h"
+#include "bp_gain.h"
 
 #include <array>
+#include <cassert>
 #include <deque>
+#include <type_traits>
 
 namespace lgcr {
 
 // LGF-backed selector / sharpen / temporal support / detail transfer
 
 namespace {
-
-template <size_t N, class Sample, class Consume>
-void forEachWindowSum(int width, int height, int radius,
-                      Sample sample, Consume consume) {
-    using Values = std::array<double, N>;
-    std::vector<Values> columns(static_cast<size_t>(width));
-    const int cachedRowCount = std::max(1, 2 * radius + 2);
-    std::vector<Values> cachedRows(static_cast<size_t>(cachedRowCount) * width);
-    int currentTop = 0;
-    int currentBottom = -1;
-
-    auto addRow = [&](int y) {
-        Values values{};
-        for (int x = 0; x < width; ++x) {
-            values.fill(0.0);
-            sample(x, y, values);
-            cachedRows[size_t(y % cachedRowCount) * width + x] = values;
-            for (size_t k = 0; k < N; ++k)
-                columns[x][k] += values[k];
-        }
-    };
-    auto removeRow = [&](int y) {
-        const Values *values = cachedRows.data() + size_t(y % cachedRowCount) * width;
-        for (int x = 0; x < width; ++x)
-            for (size_t k = 0; k < N; ++k)
-                columns[x][k] -= values[x][k];
-    };
-
-    for (int y = 0; y < height; ++y) {
-        const int top = std::max(0, y - radius);
-        const int bottom = std::min(height - 1, y + radius);
-        while (currentBottom < bottom)
-            addRow(++currentBottom);
-        while (currentTop < top)
-            removeRow(currentTop++);
-
-        Values total{};
-        int right = std::min(width - 1, radius);
-        for (int x = 0; x <= right; ++x)
-            for (size_t k = 0; k < N; ++k)
-                total[k] += columns[x][k];
-
-        for (int x = 0; x < width; ++x) {
-            const int left = std::max(0, x - radius);
-            right = std::min(width - 1, x + radius);
-            const int count = (right - left + 1) * (bottom - top + 1);
-            consume(x, y, count, total);
-            const int remove = x - radius;
-            const int add = x + radius + 1;
-            if (remove >= 0)
-                for (size_t k = 0; k < N; ++k)
-                    total[k] -= columns[remove][k];
-            if (add < width)
-                for (size_t k = 0; k < N; ++k)
-                    total[k] += columns[add][k];
-        }
-    }
-}
 
 template <class Backend>
 void minMax5(const Plane &src, Plane &minimum, Plane &maximum) {
@@ -138,7 +85,7 @@ void minMax5(const Plane &src, Plane &minimum, Plane &maximum) {
     }
 }
 
-#ifdef __AVX2__
+#if LGCR_SIMD
 template <class Backend>
 void minMax5Pair(const Plane &u, const Plane &v,
                  Plane &minimumU, Plane &maximumU,
@@ -592,88 +539,589 @@ void blendSelectorCompressed(Plane &outU, Plane &outV,
     }
 }
 
-void sharpenPlane(Plane &p, const Plane *guideLc, const Plane &guideY,
-                         double rw, double rh, double shiftX, double shiftY,
-                         const SharpenData &d) {
-    // guideLc: chroma-res luma footprint map (nullptr for luma self-guide)
-    const int w = p.w, h = p.h;
-    Plane src = p; // copy
-    const float invG2 = 1.0f / float(d.gspatial * d.gspatial);
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            const float c0 = src.at(x, y);
-            // reference luma at this sample
-            float L0;
-            if (guideLc) {
-                L0 = bilinear(guideY, (x + 0.5) * rw - 0.5 + shiftX,
-                                      (y + 0.5) * rh - 0.5 + shiftY);
-            } else {
-                L0 = c0;
-            }
-            float maxAbsDL = 0.0f, hullMin = 1e30f, hullMax = -1e30f;
-            for (int j = -2; j <= 2; ++j)
-                for (int i = -2; i <= 2; ++i) {
-                    if (guideLc)
-                        maxAbsDL = std::max(maxAbsDL,
-                                            std::fabs(guideLc->at(x + i, y + j) - L0));
-                    else
-                        maxAbsDL = std::max(maxAbsDL,
-                                            std::fabs(src.at(x + i, y + j) - L0));
-                    hullMin = std::min(hullMin, src.at(x + i, y + j));
-                    hullMax = std::max(hullMax, src.at(x + i, y + j));
-                }
-            // sigma floor from the local first-order slope (median |4-neighbor
-            // diff|): on smooth slopes this lets curvature taps pass the gate;
-            // on hard steps the median is ~0 and the gate stays strict.
-            const float c0l = src.at(x, y);
-            float nd[4] = {
-                std::fabs(src.at(x + 1, y) - c0l), std::fabs(src.at(x - 1, y) - c0l),
-                std::fabs(src.at(x, y + 1) - c0l), std::fabs(src.at(x, y - 1) - c0l),
-            };
-            std::sort(nd, nd + 4);
-            const float slopeMed = (nd[1] + nd[2]) * 0.5f;
-            const float sig = std::max(std::max(float(d.sigma), float(d.sratio) * maxAbsDL),
-                                       3.0f * slopeMed);
-            const float invS2 = 1.0f / (sig * sig);
-            float hp = 0.0f, wsum = 0.0f;
-            for (int j = -2; j <= 2; ++j)
-                for (int i = -2; i <= 2; ++i) {
-                    if (i == 0 && j == 0)
-                        continue;
-                    const float dL = (guideLc ? guideLc->at(x + i, y + j)
-                                              : src.at(x + i, y + j)) - L0;
-                    const float sim = 1.0f / (1.0f + dL * dL * invS2);
-                    const float sp = 1.0f / (1.0f + float(i * i + j * j) * invG2);
-                    const float n = sp * sim;
-                    hp += n * (c0 - src.at(x + i, y + j));
-                    wsum += n;
-                }
-            float out = c0;
-            if (wsum > 1e-6f)
-                out = c0 + float(d.alpha) * hp / wsum;
-            if (d.arMargin >= 0.0)
-                out = std::clamp(out, hullMin - float(d.arMargin), hullMax + float(d.arMargin));
-            p.at(x, y) = out;
-        }
+namespace {
+
+// Every chroma center lies on an integer or half-integer luma coordinate.
+// The center uses a point sample, while neighboring taps use footprint means.
+void sharpenCenters(float *center, int width, const Plane &luma, int y,
+                    double rw, double rh, double sx, double sy) {
+    const double lx = (rw - 1) * .5 + sx;
+    const double ly = (y + .5) * rh - .5 + sy;
+    const int left = int(lx), top = int(ly);
+    const bool halfX = lx != left, halfY = ly != top;
+    const float *a = luma.row(top), *b = luma.row(top + halfY);
+    for (int x = 0; x < width; ++x) {
+        const int i = left + int(rw) * x;
+        const float u = halfX ? (a[i] + a[i + 1]) * .5f : a[i];
+        const float v = halfX ? (b[i] + b[i + 1]) * .5f : b[i];
+        center[x] = halfY ? u + (v - u) * .5f : u;
     }
 }
 
-// Back-projection data consistency: one cheap IBP-style iteration.
-// residual = C_src - box2x2(C_out);  C_out += bp * residual (per 2x2 block)
-void backProject(Plane &cOut, const Plane &cSrc, float bp) {
-    const int cw = cSrc.w, ch = cSrc.h;
-    for (int cy = 0; cy < ch; ++cy)
-        for (int cx = 0; cx < cw; ++cx) {
-            const int x0 = 2 * cx, y0 = 2 * cy;
-            const float p00 = cOut.at(x0, y0), p10 = cOut.at(x0 + 1, y0);
-            const float p01 = cOut.at(x0, y0 + 1), p11 = cOut.at(x0 + 1, y0 + 1);
-            const float r = cSrc.at(cx, cy) - 0.25f * (p00 + p10 + p01 + p11);
-            const float dcorr = bp * r;
-            cOut.at(x0, y0) += dcorr;
-            cOut.at(x0 + 1, y0) += dcorr;
-            cOut.at(x0, y0 + 1) += dcorr;
-            cOut.at(x0 + 1, y0 + 1) += dcorr;
+template<bool Guided>
+void sharpenImpl(Plane &p, const Plane *guideLc, const Plane &luma,
+                 double rw, double rh, double sx, double sy, const SharpenData &d) {
+    using B = NativeBackend;
+    const int padded = (p.w + B::lanes - 1) / B::lanes * B::lanes;
+    // Keep five unmodified rows so the result can overwrite the input.
+    // Replicate both borders, including the final partial SIMD vector.
+    Plane src(padded + 4, 5), guide;
+    if constexpr (Guided)
+        guide.resizeDiscard(padded + 4, 5);
+    auto loadRow = [&](const Plane &in, Plane &ring, int y) {
+        const float *row = in.row(y);
+        float *dst = ring.row(y % 5);
+        dst[0] = dst[1] = row[0];
+        std::copy_n(row, p.w, dst + 2);
+        std::fill(dst + p.w + 2, dst + ring.w, row[p.w - 1]);
+    };
+
+    const float invG2 = 1.f / std::max(float(d.gspatial * d.gspatial), 1e-30f);
+    float spatial[5][5];
+    for (int j = -2; j <= 2; ++j)
+        for (int i = -2; i <= 2; ++i)
+            spatial[j + 2][i + 2] = 1.f / (1.f + float(i*i + j*j) * invG2);
+
+    std::vector<float> out(padded), center(Guided ? padded : 0);
+    int nextRow = 0;
+    for (int y = 0; y < p.h; ++y) {
+        for (; nextRow <= y + 2 && nextRow < p.h; ++nextRow) {
+            loadRow(p, src, nextRow);
+            if constexpr (Guided)
+                loadRow(*guideLc, guide, nextRow);
         }
+        const float *samples[5], *levels[5];
+        for (int j = 0; j < 5; ++j) {
+            const int slot = std::clamp(y + j - 2, 0, p.h - 1) % 5;
+            samples[j] = src.row(slot) + 2;
+            levels[j] = Guided ? guide.row(slot) + 2 : samples[j];
+        }
+        if constexpr (Guided)
+            sharpenCenters(center.data(), p.w, luma, y, rw, rh, sx, sy);
+
+        for (int x = 0; x < p.w; x += B::lanes) {
+            const auto c = B::load(samples[2] + x);
+            const auto ref = Guided ? B::load(center.data() + x) : c;
+            auto lo = c, hi = c, range = B::zero();
+            for (int j = 0; j < 5; ++j) {
+                for (int i = -2; i <= 2; ++i) {
+                    const auto v = B::load(samples[j] + x + i);
+                    lo = B::min(lo, v);
+                    hi = B::max(hi, v);
+                    if constexpr (Guided)
+                        range = B::max(range, B::abs(B::load(levels[j] + x + i) - ref));
+                }
+            }
+            if constexpr (!Guided)
+                range = B::max(c - lo, hi - c);
+
+            // The two middle slopes widen the gate on ramps while ignoring
+            // the outlying difference across a step. Their order is immaterial.
+            auto diff = [&](int j, int i) { return B::abs(B::load(samples[j] + x + i) - c); };
+            const auto l = diff(2, -1), r = diff(2, 1), t = diff(1, 0), b = diff(3, 0);
+            const auto a = B::max(B::min(l, r), B::min(t, b));
+            const auto z = B::min(B::max(l, r), B::max(t, b));
+            const auto floor = B::max(B::set1(float(d.sigma)), B::set1(float(d.sratio)) * range);
+            const auto sig = B::max(floor, B::set1(1.5f) * (a + z));
+            const auto invS2 = B::set1(1.f) / B::max(sig * sig, B::set1(1e-30f));
+            auto hp = B::zero(), weight = B::zero();
+            for (int j = 0; j < 5; ++j) {
+                for (int i = -2; i <= 2; ++i) {
+                    if (i == 0 && j == 2)
+                        continue;
+                    const auto v = B::load(samples[j] + x + i);
+                    const auto delta = (Guided ? B::load(levels[j] + x + i) : v) - ref;
+                    const auto sim = B::set1(1.f) / B::fmadd(delta * delta, invS2, B::set1(1.f));
+                    const auto w = B::set1(spatial[j][i + 2]) * sim;
+                    hp = B::fmadd(w, c - v, hp);
+                    weight = weight + w;
+                }
+            }
+            const auto eps = B::set1(1e-6f);
+            const auto update = B::set1(float(d.alpha)) * hp / B::max(weight, eps);
+            auto v = B::select(B::greater(weight, eps), c + update, c);
+            if (d.arMargin >= 0.0) {
+                const auto margin = B::set1(float(d.arMargin));
+                v = B::max(lo - margin, B::min(v, hi + margin));
+            }
+            B::store(out.data() + x, v);
+        }
+        std::copy_n(out.data(), p.w, p.row(y));
+    }
+}
+
+} // namespace
+
+void sharpenPlane(Plane &p, const Plane *guideLc, const Plane &guideY,
+                  double rw, double rh, double shiftX, double shiftY,
+                  const SharpenData &d) {
+    if (guideLc)
+        sharpenImpl<true>(p, guideLc, guideY, rw, rh, shiftX, shiftY, d);
+    else
+        sharpenImpl<false>(p, nullptr, guideY, rw, rh, shiftX, shiftY, d);
+}
+
+namespace {
+
+// The two output phases together can reference residuals from j-3 through j+3.
+constexpr int bpSlots = 8;
+static_assert(bpSlots >= 7 && (bpSlots & (bpSlots - 1)) == 0);
+inline int bpSlot(int y) { return y & (bpSlots - 1); }
+
+// All same-size 420 apertures have stride two. Fuse the horizontal
+// decimation with vertical filtering, avoiding a full intermediate frame.
+void bpResidualRow(const Plane &out, const Plane &src, Plane &r,
+                   bool left, const WeightTable &wy, int y, float *line) {
+    const float *a = out.row(std::max(0, wy.start[y]));
+    const float *b = out.row(wy.start[y] + 1);
+    const float *c = out.row(std::min(out.h - 1, wy.start[y] + 2));
+    const float *w = wy.w.data() + size_t(y) * wy.sup;
+    if (wy.sup == 2) {
+        for (int x = 0; x < out.w; ++x)
+            line[x] = (a[x] + b[x]) * .5f;
+    } else {
+        for (int x = 0; x < out.w; ++x)
+            line[x] = w[0]*a[x] + w[1]*b[x] + w[2]*c[x];
+    }
+    float *dst = r.row(bpSlot(y));
+    const float *s = src.row(y);
+    if (left) {
+        dst[0] = s[0] - (2*line[0] + line[1]) / 3;
+        for (int i = 1; i < src.w; ++i)
+            dst[i] = s[i] - .25f*(line[2*i-1] + 2*line[2*i] + line[2*i+1]);
+    } else {
+        for (int i = 0; i < src.w; ++i)
+            dst[i] = s[i] - .5f*(line[2*i] + line[2*i+1]);
+    }
+}
+
+// The shared gain falls at isolated or oscillatory samples (small central
+// differences relative to the residual), and for large absolute residuals.
+// Apply it before the transpose, keeping the correct overlap normalization.
+template<bool Local, bool Bleed>
+void attenuateResidualRow(float lanczos, const Plane &activity, const Plane &u,
+                          const Plane &v, Plane &ru, Plane &rv, int y) {
+    const float *a = u.row(y), *b = v.row(y);
+    const float *up = u.row(std::max(0,y-1)), *vp = v.row(std::max(0,y-1));
+    const float *un = u.row(std::min(u.h-1,y+1)), *vn = v.row(std::min(v.h-1,y+1));
+    const float *applied = activity.w ? activity.row(y) : nullptr;
+    float *du = ru.row(bpSlot(y)), *dv = rv.row(bpSlot(y));
+    auto apply = [&](int x, int l, int h)
+#if defined(__GNUC__)
+                     __attribute__((always_inline))
+#endif
+    {
+        const float gain =
+            residualGain<Local, Bleed>(lanczos, applied ? applied[x] : 0.f, du[x], dv[x], a[x], a[l],
+                                       a[h], up[x], un[x], b[x], b[l], b[h], vp[x], vn[x]);
+        du[x] *= gain;
+        dv[x] *= gain;
+    };
+    apply(0,0,std::min(1,u.w-1));
+    for (int x = 1; x < u.w-1; ++x) apply(x,x-1,x+1);
+    if (u.w > 1) apply(u.w-1,u.w-2,u.w-1);
+}
+
+// Consecutive output rows only use the pairs (j-1,j), (j,j+1).
+// Recycle the older hull row when the next pair starts.
+void bpBoundsRow(const Plane &src, int y, Plane &lo, Plane &hi) {
+    const float *a = src.row(std::max(0,y-1)), *b = src.row(y);
+    const float *c = src.row(std::min(src.h-1,y+1));
+    float *mn = lo.row(y & 1), *mx = hi.row(y & 1);
+    auto apply = [&](int x, int l, int h) {
+        auto low = [&](int i) { return std::min(a[i], std::min(b[i], c[i])); };
+        auto high = [&](int i) { return std::max(a[i], std::max(b[i], c[i])); };
+        mn[x] = std::min(low(l), std::min(low(x), low(h)));
+        mx[x] = std::max(high(l), std::max(high(x), high(h)));
+    };
+    apply(0,0,std::min(1,src.w-1));
+    for (int x = 1; x < src.w-1; ++x) apply(x,x-1,x+1);
+    if (src.w > 1) apply(src.w-1,src.w-2,src.w-1);
+}
+
+// A fixed 2:1 lattice has one interior decimation phase and two transpose
+// phases. Share the coefficients there, keeping exact tables at the edges.
+// With left siting, the even samples hit the zeros of the triangle or
+// Lanczos kernel except at the center. Skip those taps in SIMD interiors
+// (sin(n*pi) in the reference table can leave tiny rounding residuals).
+template<int Taps, bool Up, bool Left = false>
+void bpHorizontal(const float *s, int width, float *d, const WeightTable &t,
+                  [[maybe_unused]] float *phases = nullptr) {
+    constexpr int border = 2*Taps;
+    const int end = t.n-border;
+    auto edge = [&](int i) {
+        const float *weights = t.w.data() + size_t(i)*Taps;
+        float sum = 0;
+        for (int j = 0; j < Taps; ++j)
+            sum += s[std::clamp(t.start[i]+j, 0, width-1)]*weights[j];
+        d[i] = sum;
+    };
+    int i = 0;
+    for (; i < std::min(t.n, border); ++i) edge(i);
+    if (i < end) {
+        const float *w = t.w.data()+size_t(border)*Taps;
+        const int first = t.start[border];
+        if constexpr (Up) {
+            const int second = t.start[border+1];
+#if LGCR_SIMD
+            // Evaluate one vector per phase, then interleave.
+            for (; i <= end - 2 * kLanes; i += 2 * kLanes) {
+                const int j = (i-border)/2;
+                auto a = hn::Zero(df), b = a;
+                for (int k = 0; k < Taps; ++k) {
+                    if (!Left || k == Taps / 2 - 1)
+                        a = hn::MulAdd(hn::Set(df, w[k]), hn::LoadU(df, s + first + j + k), a);
+                    b = hn::MulAdd(hn::Set(df, w[Taps + k]), hn::LoadU(df, s + second + j + k), b);
+                }
+                hn::StoreInterleaved2(a, b, df, d + i);
+            }
+#endif
+            for (; i < end; i+=2) {
+                const int j = (i-border)/2;
+                float a = 0, b = 0;
+                for (int k = 0; k < Taps; ++k) {
+                    a += w[k]*s[first+j+k];
+                    b += w[Taps+k]*s[second+j+k];
+                }
+                d[i] = a;
+                d[i+1] = b;
+            }
+        } else {
+#if LGCR_SIMD
+            // Split the overlapping windows once instead of shuffling the
+            // same samples for each pair of taps. Both phases share one work row.
+            float *even = phases, *odd = phases + t.n;
+            const int pairs = end - border + Taps / 2 - 1;
+            int j = 0;
+            for (; j + kLanes <= pairs; j += kLanes) {
+                FloatVec a, b;
+                hn::LoadInterleaved2(df, s + first + 2*j, a, b);
+                hn::StoreU(a, df, even + j);
+                hn::StoreU(b, df, odd + j);
+            }
+            for (; j < pairs; ++j) {
+                even[j] = s[first + 2*j];
+                odd[j] = s[first + 2*j + 1];
+            }
+            for (; i + kLanes <= end; i += kLanes) {
+                auto sum = hn::Zero(df);
+                for (int k = 0; k < Taps; k += 2) {
+                    const int offset = i - border + k/2;
+                    if (!Left || k == Taps / 2)
+                        sum = hn::MulAdd(hn::Set(df, w[k]), hn::LoadU(df, even + offset), sum);
+                    sum = hn::MulAdd(hn::Set(df, w[k+1]), hn::LoadU(df, odd + offset), sum);
+                }
+                hn::StoreU(sum, df, d + i);
+            }
+#endif
+            for (; i < end; ++i) {
+                float a = 0;
+                for (int k = 0; k < Taps; ++k)
+                    a += w[k]*s[first+2*(i-border)+k];
+                d[i] = a;
+            }
+        }
+    }
+    for (; i < t.n; ++i) edge(i);
+}
+
+// At most six Lanczos rows followed by two triangle rows. Append
+// the filters in order so the vertical dot product has one accumulator.
+struct BPVertical {
+    int count = 0;
+    const float *row[8];
+    float gain[8];
+
+    void project(float *dst, int n) const {
+        auto apply = [&](auto taps) {
+            for (int x = 0; x < n; ++x) {
+                float sum = 0;
+                for (int k = 0; k < taps; ++k) sum += gain[k]*row[k][x];
+                dst[x] = sum;
+            }
+        };
+        if (count == 6) apply(std::integral_constant<int, 6>{});
+        else if (count == 2) apply(std::integral_constant<int, 2>{});
+        else if (count == 8) apply(std::integral_constant<int, 8>{});
+        else apply(count);
+    }
+};
+
+// Model the encoder as a sum of complete 2-D operators. Mixing each
+// axis independently would introduce unwanted cross terms.
+struct BPFilter {
+    float weight;
+    bool left;
+    WeightTable x, y, tx, ty;
+    // The residual producer and both transpose rings advance together.
+    Plane rows[2];
+    int nextRow[2]{};
+
+    BPFilter(float w, BPKernel kernel, const LGCRData &d, FrameScratchAllocator *scratch)
+        : weight(w), left(d.shiftX == -.5) {
+        if (weight <= 0) return;
+        x = bpWeights(d.outW, d.shiftX, kernel);
+        y = bpWeights(d.outH, d.shiftY, kernel);
+        tx = bpTranspose(x);
+        ty = bpTranspose(y);
+        for (Plane &p : rows) p = scratchPlane(scratch, d.outW, ty.sup);
+    }
+
+    template<int Taps>
+    void downRow(const Plane &out, const Plane &src, Plane &r, Plane &work, int j) {
+        float *pred = work.row(0), *line = work.row(1);
+        const float *w = y.w.data()+size_t(j)*Taps;
+        const float *a[Taps];
+        for (int k = 0; k < Taps; ++k)
+            a[k] = out.row(std::clamp(y.start[j]+k,0,out.h-1));
+        for (int i = 0; i < out.w; ++i) {
+            float v = 0;
+            for (int k = 0; k < Taps; ++k) v += w[k]*a[k][i];
+            line[i] = v;
+        }
+        if (left) bpHorizontal<Taps,false,true>(line,out.w,pred,x,work.row(2));
+        else bpHorizontal<Taps,false>(line,out.w,pred,x,work.row(2));
+        const float *s = src.row(j);
+        float *dst = r.row(bpSlot(j));
+        for (int i = 0; i < r.w; ++i) dst[i] += weight*(s[i]-pred[i]);
+    }
+
+    void append(const Plane &r, int j, BPVertical &vertical, int channel) {
+        Plane &ring = rows[channel];
+        int &next = nextRow[channel];
+        const float *w = ty.w.data()+size_t(j)*ty.sup;
+        // The residual plane stores ring slots. The transpose table
+        // spans the full output height, twice the number of residual rows.
+        const int end = std::min(ty.start[j] + ty.sup, ty.n / 2);
+        for (; next < end; ++next) {
+            float *dst = ring.row(next % ty.sup);
+            if (tx.sup == 2) bpHorizontal<2,true>(r.row(bpSlot(next)),r.w,dst,tx);
+            else if (left) bpHorizontal<6,true,true>(r.row(bpSlot(next)),r.w,dst,tx);
+            else bpHorizontal<6,true>(r.row(bpSlot(next)),r.w,dst,tx);
+        }
+        for (int k = 0; k < ty.sup; ++k) {
+            if (w[k] == 0) continue;
+            vertical.row[vertical.count] = ring.row((ty.start[j]+k) % ty.sup);
+            vertical.gain[vertical.count++] = weight*w[k];
+        }
+    }
+};
+
+using BPFilters = std::array<BPFilter, 2>;
+
+// Apply D^T / (D^T 1) by gathering two phases, instead of scattering
+// overlapping 2x2 / 3x3 footprints to a full-sized delta plane.
+// At the truncated aperture, the two contributions are 1/3 and 1/4,
+// giving normalized weights 4/7 and 3/7. Hulls stay bilinear throughout.
+template<bool Left, bool Clamp, bool Mixed = false>
+void bpApply(Plane &out, const Plane &src, const Plane &r, Plane &lo, Plane &hi,
+             const LGCRData &d, float gain, BPFilters &filters, float area,
+             int channel, int j, Plane &work) {
+    const int n = r.w;
+    const float margin = float(d.arMargin);
+    float *low = work.row(1), *high = low + n;
+    float *alt = Mixed ? work.row(2) : nullptr;
+    if constexpr (Clamp) {
+        if (j == 0) bpBoundsRow(src, 0, lo, hi);
+    }
+    for (int y = 2*j; y < 2*j+2; ++y) {
+        const bool centered = d.shiftY == 0;
+        const bool odd = (y & 1) != 0;
+        const int k = std::clamp(j + (odd ? 1 : -1), 0, src.h - 1);
+        const float fy = centered ? .25f : (odd == (d.shiftY < 0) ? .5f : 0.f);
+        float wy = centered ? 0.f : fy;
+        if (d.shiftY < 0 && y == 1) wy = 3.f/7;
+        if (d.shiftY > 0 && y == out.h - 2) wy = 3.f/7;
+        auto blend = [&](float *dst, const float *a, const float *b, float w) {
+            for (int i = 0; i < n; ++i)
+                dst[i] = a[i] + w * (b[i] - a[i]);
+        };
+        // For centered 4:2:0, both output rows use the same residual.
+        // Only the hull needs vertical interpolation in that case.
+        const float *delta = r.row(bpSlot(j));
+        if (wy != 0) {
+            blend(work.row(0), delta, r.row(bpSlot(k)), wy);
+            delta = work.row(0);
+        }
+        if constexpr (Clamp) {
+            if (k > j) bpBoundsRow(src, k, lo, hi);
+            blend(low, lo.row(j & 1), lo.row(k & 1), fy);
+            blend(high, hi.row(j & 1), hi.row(k & 1), fy);
+        }
+        float *dst = out.row(y);
+        BPVertical vertical;
+        if constexpr (Mixed) {
+            for (auto &f : filters)
+                if (f.weight > 0) f.append(r, y, vertical, channel);
+        }
+        auto pair = [&](int i, int l, int h, float wx)
+#if defined(__GNUC__)
+            __attribute__((always_inline))
+#endif
+        {
+            auto write = [&](int x, int neighbor, float f, float step)
+#if defined(__GNUC__)
+                __attribute__((always_inline))
+#endif
+            {
+                const float base = dst[x];
+                if constexpr (Mixed) step = area*step + alt[x];
+                float value = base + gain * step;
+                if constexpr (Clamp) {
+                    const float mn = low[i] + f*(low[neighbor]-low[i]) - margin;
+                    const float mx = high[i] + f*(high[neighbor]-high[i]) + margin;
+                    value = std::clamp(value, std::min(base, mn), std::max(base, mx));
+                }
+                dst[x] = value;
+            };
+            write(2*i, l, Left ? 0.f : .25f, delta[i]);
+            write(2*i+1, h, Left ? .5f : .25f, delta[i] + wx*(delta[h]-delta[i]));
+        };
+#if LGCR_SIMD && HWY_ARCH_X86 && HWY_NATIVE_FMA && defined(__GNUC__) && !defined(__clang__)
+        // Keep the vertical dot product in registers through both output
+        // phases and their hull clamps. Specialize the two common lengths
+        // (triangle and Lanczos), sharing the loop for clipped borders.
+        if constexpr (Mixed && Clamp) {
+            auto project = [&](auto taps) {
+                auto edge = [&](int i, int l, int h, float wx) {
+                    for (int x = 2*i; x < 2*i+2; ++x) {
+                        float s = 0;
+                        for (int k = 0; k < taps; ++k) s += vertical.gain[k]*vertical.row[k][x];
+                        alt[x] = s;
+                    }
+                    pair(i, l, h, wx);
+                };
+                edge(0, 0, 1, Left ? 3.f/7 : 0.f);
+                int i = 1;
+                for (; i+kLanes <= n-1; i += kLanes) {
+                    auto a = hn::Zero(df), b = a;
+                    for (int k = 0; k < taps; ++k) {
+                        const float *row = vertical.row[k] + 2*i;
+                        const auto w = hn::Set(df, vertical.gain[k]);
+                        a = hn::MulAdd(w, hn::LoadU(df, row), a);
+                        b = hn::MulAdd(w, hn::LoadU(df, row+kLanes), b);
+                    }
+                    auto blendX = [&](const float *p, int offset, float f) {
+                        const auto c = hn::LoadU(df, p+i);
+                        if (f == 0.f) return c;
+                        return hn::MulAdd(hn::Set(df, f), hn::Sub(hn::LoadU(df, p+i+offset), c), c);
+                    };
+                    auto write = [&](FloatVec base, FloatVec projected, FloatVec step,
+                                     int offset, float f) {
+                        step = hn::MulAdd(hn::Set(df, area), step, projected);
+                        const auto v = hn::MulAdd(hn::Set(df, gain), step, base);
+                        const auto mn = hn::Sub(blendX(low, offset, f), hn::Set(df, margin));
+                        const auto mx = hn::Add(blendX(high, offset, f), hn::Set(df, margin));
+                        // x86 MIN/MAX keep the second operand on ties.
+                        return hn::Min(hn::Max(mx, base), hn::Max(hn::Min(mn, base), v));
+                    };
+                    FloatVec even, odd;
+                    hn::LoadInterleaved2(df, dst + 2*i, even, odd);
+                    even = write(even, hn::ConcatEven(df,b,a), hn::LoadU(df,delta+i), -1, Left ? 0.f : .25f);
+                    odd = write(odd, hn::ConcatOdd(df,b,a), blendX(delta,1,Left ? .5f : 0.f), 1, Left ? .5f : .25f);
+                    hn::StoreInterleaved2(even, odd, df, dst + 2*i);
+                }
+                for (; i < n-1; ++i) edge(i, i-1, i+1, Left ? .5f : 0.f);
+                edge(n-1, n-2, n-1, 0.f);
+            };
+            if (n >= kLanes + 2) {
+                if (vertical.count == 2) project(std::integral_constant<int, 2>{});
+                else if (vertical.count == 6) project(std::integral_constant<int, 6>{});
+                else project(vertical.count);
+                continue;
+            }
+        }
+#endif
+        if constexpr (Mixed) vertical.project(alt, out.w);
+        pair(0, 0, std::min(n-1, 1), Left ? 3.f/7 : 0.f);
+        for (int i = 1; i < n-1; ++i)
+            pair(i, i-1, i+1, Left ? .5f : 0.f);
+        if (n > 1) pair(n-1, n-2, n-1, 0.f);
+    }
+}
+
+} // namespace
+
+void backProject(const BPEstimate &model, const Plane &activity,
+                 Plane &outU, Plane &outV, const Plane &u, const Plane &v,
+                 const LGCRData &d, FrameScratchAllocator *scratch, PipelineMetrics *metrics) {
+    const bool left = d.shiftX < 0;
+    const float area = std::max(0.f, 1.f-model.lanczos-model.triangle);
+    BPFilters filters = {{{model.lanczos, BPKernel::Lanczos, d, scratch},
+                          {model.triangle, BPKernel::Triangle, d, scratch}}};
+    const auto wy = areaWeights(outU.h, u.h, d.shiftY);
+    // Eight slots cover the seven-row residual window with one spare.
+    Plane ru = scratchPlane(scratch, u.w, bpSlots), rv = scratchPlane(scratch, u.w, bpSlots);
+    const bool mixed = model.lanczos > 0 || model.triangle > 0;
+    // Forward prediction, vertical line and phase split reuse the
+    // update's delta, paired hulls and alternate correction, respectively.
+    // Each of these fits in one full-width row, regardless of stride.
+    assert(outU.w == 2*u.w && outU.h == 2*u.h);
+    Plane work = scratchPlane(scratch, outU.w, mixed ? 3 : 2);
+    auto residual = [&](const Plane &out, const Plane &src, Plane &r, int y) {
+        if (area > 0) bpResidualRow(out, src, r, left, wy, y, work.row(0));
+        if (!mixed) return;
+        float *dst = r.row(bpSlot(y));
+        if (area == 0) std::fill_n(dst, r.w, 0.f);
+        else for (int x = 0; x < r.w; ++x) dst[x] *= area;
+        for (auto &f : filters) {
+            if (f.weight <= 0) continue;
+            if (f.x.sup == 4) f.downRow<4>(out, src, r, work, y);
+            else f.downRow<12>(out, src, r, work, y);
+        }
+    };
+    const bool adaptive = d.bpKernel == BPKernel::Adaptive;
+    auto produce = [&](int y) {
+        {
+            ScopedCpuTimer timer(metrics, CpuProfileSlot::BPForward);
+            residual(outU, u, ru, y);
+            residual(outV, v, rv, y);
+        }
+        if (!d.adaptiveBP) return;
+        ScopedCpuTimer timer(metrics, CpuProfileSlot::BPAttenuate);
+        auto attenuate = [&](auto local, auto bleed) {
+            attenuateResidualRow<local,bleed>(model.lanczos, activity, u, v, ru, rv, y);
+        };
+        auto select = [&](auto local) {
+            if (adaptive && d.bpBleed) attenuate(local, std::true_type{});
+            else attenuate(local, std::false_type{});
+        };
+        if (adaptive && d.bpLocal) select(std::true_type{});
+        else select(std::false_type{});
+    };
+    Plane low[2], high[2];
+    if (d.arMargin >= 0) {
+        for (int c = 0; c < 2; ++c) {
+            low[c] = scratchPlane(scratch, u.w, 2);
+            high[c] = scratchPlane(scratch, u.w, 2);
+        }
+    }
+    const float gain = float(d.bp)*model.gain;
+    auto apply = [&](Plane &out, const Plane &src, const Plane &r, int channel, int j) {
+        Plane &lo = low[channel], &hi = high[channel];
+        auto update = [&](auto phase, auto clamp) {
+            if (mixed) bpApply<phase, clamp, true>(out, src, r, lo, hi, d, gain, filters, area, channel, j, work);
+            else bpApply<phase, clamp>(out, src, r, lo, hi, d, gain, filters, area, channel, j, work);
+        };
+        if (d.arMargin >= 0) {
+            if (left) update(std::true_type{}, std::true_type{});
+            else update(std::false_type{}, std::true_type{});
+        } else if (left) update(std::true_type{}, std::false_type{});
+        else update(std::false_type{}, std::false_type{});
+    };
+    // For a 12-tap footprint starting at 2*i + {0,1} - 6, the
+    // transpose for rows 2*j and 2*j+1 can only use i in [j-3,j+3].
+    // The first uncomputed residual (j+4) starts at 2*j+2 or later,
+    // so we can overwrite both rows now. The same argument for the
+    // 4-tap triangle and the smaller area footprint needs one row.
+    const int lookahead = model.lanczos > 0 ? 3 : 1;
+    int produced = 0;
+    for (int j = 0; j < u.h; ++j) {
+        while (produced < std::min(j + lookahead + 1, u.h)) produce(produced++);
+        ScopedCpuTimer timer(metrics, CpuProfileSlot::BPUpdate);
+        apply(outU, u, ru, 0, j);
+        apply(outV, v, rv, 1, j);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -689,55 +1137,144 @@ void blockMatch(const Plane &cur, const Plane &nbr, int blockSize, int search,
     mvy.assign(size_t(bw) * bh, 0);
     conf.assign(size_t(bw) * bh, 0.0f);
     const float invT2 = 1.0f / (tsad * tsad);
+    const float noiseVariance = 0.25f * tsad * tsad;
 
     for (int by = 0; by < bh; ++by)
         for (int bx = 0; bx < bw; ++bx) {
+            const size_t idx = size_t(by) * bw + bx;
             const int x0 = bx * blockSize, y0 = by * blockSize;
             const int bw_ = std::min(blockSize, cur.w - x0);
             const int bh_ = std::min(blockSize, cur.h - y0);
-            float best = 1e30f, sad0 = 1e30f;
             double sum = 0.0, sum2 = 0.0;
-            int bdx = 0, bdy = 0;
-            for (int j = 0; j < bh_; j += 2)
+            float sad0 = 0.0f;
+            for (int j = 0; j < bh_; j += 2) {
+                const float *a = cur.row(y0 + j) + x0;
+                const float *b = nbr.row(y0 + j) + x0;
                 for (int i = 0; i < bw_; i += 2) {
-                    const float v = cur.at(x0 + i, y0 + j);
+                    const float v = a[i];
                     sum += v;
                     sum2 += double(v) * v;
+                    sad0 += std::fabs(v - b[i]);
                 }
+            }
             const float npix = float((bw_ + 1) / 2 * ((bh_ + 1) / 2));
-            for (int dy = -search; dy <= search; ++dy)
-                for (int dx = -search; dx <= search; ++dx) {
-                    if (x0 + dx < 0 || y0 + dy < 0 ||
-                        x0 + dx + bw_ > cur.w || y0 + dy + bh_ > cur.h)
-                        continue;
-                    float sad = 0;
-                    for (int j = 0; j < bh_; j += 2)
+            const float snapThreshold = 0.10f * tsad;
+            const float margin = snapThreshold * npix;
+            float best = sad0;
+            int bdx = 0, bdy = 0;
+            // Skip the search when even a perfect match would snap to zero.
+            if (sad0 > margin && search > 0) {
+                const int minX = std::max(-search, -x0);
+                const int maxX = std::min(search, cur.w - x0 - bw_);
+                const int minY = std::max(-search, -y0);
+                int maxY = std::min(search, cur.h - y0 - bh_);
+                auto scalarSad = [&](int dx, int dy, float limit) {
+                    float sad = 0.0f;
+                    for (int j = 0; j < bh_ && sad <= limit; j += 2) {
+                        const float *a = cur.row(y0 + j) + x0;
+                        const float *b = nbr.row(y0 + dy + j) + x0 + dx;
                         for (int i = 0; i < bw_; i += 2)
-                            sad += std::fabs(cur.at(x0 + i, y0 + j) -
-                                             nbr.at(x0 + dx + i, y0 + dy + j));
-                    if (dx == 0 && dy == 0)
-                        sad0 = sad;
-                    // Equal SAD: prefer the smaller motion (zero-motion
-                    // bias). On a straight edge the tangential component is
-                    // unobservable (aperture problem) but harmless — the
-                    // fetched samples are identical along iso-contours.
-                    const int mnorm = std::abs(dx) + std::abs(dy);
-                    const int bnorm = std::abs(bdx) + std::abs(bdy);
-                    if (sad < best || (sad == best && mnorm < bnorm)) {
+                            sad += std::fabs(a[i] - b[i]);
+                    }
+                    return sad;
+                };
+#if LGCR_SIMD
+                // On coherent pans, test the displacement shared by the blocks
+                // above and to the left. Only a full SAD can supply a bound.
+                // The regular scan still chooses the winner in its original order.
+                float bound = sad0;
+                if (bx && by && mvx[idx - 1] == mvx[idx - bw] && mvy[idx - 1] == mvy[idx - bw]) {
+                    const int dx = mvx[idx - 1], dy = mvy[idx - 1];
+                    if ((dx || dy) && dx >= minX && dx <= maxX && dy >= minY && dy <= maxY &&
+                        std::fabs(cur.row(y0)[x0] - nbr.row(y0 + dy)[x0 + dx]) <= snapThreshold) {
+                        const float cost = scalarSad(dx, dy, margin);
+                        if (cost <= margin)
+                            bound = cost;
+                    }
+                }
+#endif
+                auto consider = [&](int dx, int dy, float sad) {
+                    // Keep the first minimum with the smallest Manhattan norm.
+                    if (sad < best || (sad == best &&
+                        std::abs(dx) + std::abs(dy) < std::abs(bdx) + std::abs(bdy))) {
                         best = sad;
                         bdx = dx;
                         bdy = dy;
+                        // A tie with a perfect match can only win on a smaller norm.
+                        if (sad == 0.0f)
+                            maxY = std::min(maxY, std::abs(dx) + std::abs(dy) - 1);
                     }
-                }
+                };
+                // Keep the extra SIMD test out of the loop on noisy blocks.
+                auto searchRows = [&]([[maybe_unused]] auto early) {
+                    for (int dy = minY; dy <= maxY; ++dy) {
+                        int dx = minX;
+#if LGCR_SIMD
+                        // Each lane tests a horizontal displacement, keeping the scalar
+                        // sample order and tie-breaking exact even on periodic textures.
+                        // Pair two strips so each current sample feeds two independent
+                        // SAD sums. Overlap the last strip to keep all loads in bounds.
+                        if (cur.w - bw_ + 1 >= kLanes) {
+                            const int last = std::max(-x0, maxX - kLanes + 1);
+                            auto accept = [&](int start, FloatVec sad) {
+                                if (hn::AllTrue(df, hn::Gt(sad, hn::Set(df, best))))
+                                    return;
+                                float costs[kLanes];
+                                hn::StoreU(sad, df, costs);
+                                // With a narrow search some loaded lanes are outside the window.
+                                const int begin = std::max(0, minX - start);
+                                const int end = std::min(kLanes, maxX + 1 - start);
+                                for (int k = begin; k < end; ++k)
+                                    consider(start + k, dy, costs[k]);
+                            };
+                            for (; dx <= maxX; dx += 2 * kLanes) {
+                                const int left = std::min(dx, last);
+                                const int right = std::min(dx + kLanes, last);
+                                FloatVec lo = hn::Zero(df), hi = hn::Zero(df);
+                                int j = 0;
+                                for (; j < bh_; j += 2) {
+                                    const float *a = cur.row(y0 + j) + x0;
+                                    const float *b = nbr.row(y0 + dy + j) + x0;
+                                    for (int i = 0; i < bw_; i += 2) {
+                                        const auto v = hn::Set(df, a[i]);
+                                        lo = hn::Add(lo, hn::Abs(hn::Sub(v, hn::LoadU(df, b + left + i))));
+                                        hi = hn::Add(hi, hn::Abs(hn::Sub(v, hn::LoadU(df, b + right + i))));
+                                    }
+                                    if constexpr (early) {
+                                        // After two sampled rows, reject only if both
+                                        // strips already exceed the bound. Keep ties.
+                                        if (j == 2 && hn::AllTrue(df, hn::Gt(
+                                                hn::Min(lo, hi), hn::Set(df, bound))))
+                                            break;
+                                    }
+                                }
+                                if (j < bh_)
+                                    continue;
+                                accept(left, lo);
+                                if (left != right)
+                                    accept(right, hi);
+                            }
+                        }
+#endif
+                        for (; dx <= maxX; ++dx)
+                            consider(dx, dy, scalarSad(dx, dy, best));
+                    }
+                };
+#if LGCR_SIMD
+                if (bound <= margin)
+                    searchRows(std::true_type{});
+                else
+#endif
+                    searchRows(std::false_type{});
+            }
             // Zero-motion snap: accept a nonzero vector only when it beats
             // staying put by a real margin. In noisy flat blocks the search
             // otherwise mines a random small vector out of the noise.
-            if ((bdx != 0 || bdy != 0) && sad0 - best <= 0.10f * tsad * npix) {
+            if ((bdx != 0 || bdy != 0) && sad0 - best <= margin) {
                 bdx = 0;
                 bdy = 0;
                 best = sad0;
             }
-            const size_t idx = size_t(by) * bw + bx;
             mvx[idx] = int16_t(bdx);
             mvy[idx] = int16_t(bdy);
             const float sadPx = best / npix;
@@ -749,7 +1286,7 @@ void blockMatch(const Plane &cur, const Plane &nbr, int blockSize, int search,
             // dragged chroma texture across the frame (0.012 -> 0.059).
             const float var = float(std::max(0.0, sum2 / npix - (sum / npix) * (sum / npix)));
             const float matchQ = 1.0f / (1.0f + sadPx * sadPx * invT2);
-            const float uniq = var / (var + 0.25f * tsad * tsad);
+            const float uniq = var / (var + noiseVariance);
             conf[idx] = matchQ * uniq;
         }
 }
@@ -779,22 +1316,30 @@ void applyChromaConsistency(const Plane &curU, const Plane &curV,
             const int cy0 = std::clamp(int(std::floor(ly0 / rh)), 0, curU.h - 1);
             const int cx1 = std::clamp(int(std::ceil(lx1 / rw)), cx0 + 1, curU.w);
             const int cy1 = std::clamp(int(std::ceil(ly1 / rh)), cy0 + 1, curU.h);
-            const double mx = mvx[bi] / rw;
-            const double my = mvy[bi] / rh;
-
-            delta.clear();
+            // Every pixel in this block uses the same chroma displacement.
+            // Round nearest with ties toward +infinity: after clamping at zero
+            // this matches lround(position + displacement) on both axes.
+            const int dx = int(std::floor(mvx[bi] / rw + 0.5));
+            const int dy = int(std::floor(mvy[bi] / rh + 0.5));
+            const size_t count = size_t(cx1 - cx0) * (cy1 - cy0);
+            delta.resize(count);
+            float *dst = delta.data();
             for (int cy = cy0; cy < cy1; ++cy) {
+                const int ny = std::clamp(cy + dy, 0, nbrU.h - 1);
+                const float *u = curU.row(cy), *v = curV.row(cy);
+                const float *nu = nbrU.row(ny), *nv = nbrV.row(ny);
                 for (int cx = cx0; cx < cx1; ++cx) {
-                    const int nx = std::clamp(int(std::lround(cx + mx)), 0, nbrU.w - 1);
-                    const int ny = std::clamp(int(std::lround(cy + my)), 0, nbrU.h - 1);
-                    delta.push_back(std::max(std::fabs(curU.at(cx, cy) - nbrU.at(nx, ny)),
-                                             std::fabs(curV.at(cx, cy) - nbrV.at(nx, ny))));
+                    const int nx = std::clamp(cx + dx, 0, nbrU.w - 1);
+                    dst[cx - cx0] = std::max(std::fabs(u[cx] - nu[nx]), std::fabs(v[cx] - nv[nx]));
                 }
+                dst += cx1 - cx0;
             }
-            const size_t mid = delta.size() / 2;
+            if (std::all_of(delta.begin(), delta.end(), [](float x) { return x == 0.0f; }))
+                continue;
+            const size_t mid = count / 2;
             std::nth_element(delta.begin(), delta.begin() + mid, delta.end());
             float median = delta[mid];
-            if ((delta.size() & 1) == 0) {
+            if ((count & 1) == 0) {
                 const float lower = *std::max_element(delta.begin(), delta.begin() + mid);
                 median = 0.5f * (lower + median);
             }
@@ -811,65 +1356,63 @@ void applyChromaConsistency(const Plane &curU, const Plane &curV,
 // ---------------------------------------------------------------------------
 
 static float median3(float a, float b, float c) {
-    return a + b + c - std::min({a, b, c}) - std::max({a, b, c});
+    return a + b + c - std::min(std::min(a, b), c) - std::max(std::max(a, b), c);
 }
 
-#ifdef __AVX2__
-void affineFixed5Avx2(const Plane &cb, const Plane &cr,
-                      const std::array<const Plane *, 3> &yc,
-                      double eps, double epsSig,
-                      AffineMaps &m) {
-    constexpr int momentCount = 16;
-    constexpr int ringRows = 5;
-    const int width = cb.w, height = cb.h;
-    std::vector<double> columns(size_t(momentCount) * width, 0.0);
-    std::vector<double> ring(size_t(momentCount) * ringRows * width);
-    int currentTop = 0, currentBottom = -1;
+static void affineMedianRow(const std::array<const Plane *, 3> &yc, int y, Plane &dst) {
+    const float *a = yc[0]->row(y), *b = yc[1]->row(y), *c = yc[2]->row(y);
+    float *out = dst.row(y);
+    int x = 0;
+#if LGCR_SIMD
+    for (; x + kLanes <= dst.w; x += kLanes) {
+        const auto u = hn::LoadU(df, a + x), v = hn::LoadU(df, b + x), w = hn::LoadU(df, c + x);
+        const auto sum = hn::Add(hn::Add(u, v), w);
+        const auto lo = hn::Min(w, hn::Min(v, u));
+        const auto hi = hn::Max(w, hn::Max(v, u));
+        hn::StoreU(hn::Sub(hn::Sub(sum, lo), hi), df, out + x);
+    }
+#endif
+    for (; x < dst.w; ++x)
+        out[x] = median3(a[x], b[x], c[x]);
+}
 
-    auto ringPlane = [&](int moment, int row) {
-        return ring.data() + (size_t(moment) * ringRows + row % ringRows) * width;
-    };
+#if LGCR_SIMD
+void affineFixed5Simd(const Plane &cb, const Plane &cr, const std::array<const Plane *, 3> &yc, double eps,
+                      double epsSig, AffineMaps &m) {
+    constexpr int momentCount = 16;
+    const int width = cb.w, height = cb.h;
+    // Keep the moment planes on distinct cache sets even at power-of-two widths.
+    const int pitch = ((width + 7) & ~7) | 8;
+    std::vector<double> columns(size_t(momentCount) * pitch, 0.0);
+    int currentTop = 0, currentBottom = -1;
     auto column = [&](int moment) {
-        return columns.data() + size_t(moment) * width;
+        return columns.data() + size_t(moment) * pitch;
     };
-    auto addRow = [&](int y) {
+
+    // Recompute the outgoing row from five float sources instead of storing
+    // sixteen double products per sample in a five-row ring. Products of two
+    // floats are exact in double. Keep the original subtract-then-add order.
+    auto updateRow = [&](int y, auto remove) {
+        const float *u = cb.row(y), *v = cr.row(y);
+        auto update = [&](int k, int x, double value) {
+            if constexpr (remove) column(k)[x] -= value;
+            else column(k)[x] += value;
+        };
         for (int x = 0; x < width; ++x) {
-            const double u = cb.row(y)[x], v = cr.row(y)[x];
-            ringPlane(0, y)[x] = u; ringPlane(1, y)[x] = u * u;
-            ringPlane(2, y)[x] = v; ringPlane(3, y)[x] = v * v;
-            for (int k = 0; k < 3; ++k) {
-                const double ly = yc[k]->row(y)[x];
-                const int base = 4 + 4 * k;
-                ringPlane(base, y)[x] = ly;
-                ringPlane(base + 1, y)[x] = ly * ly;
-                ringPlane(base + 2, y)[x] = ly * u;
-                ringPlane(base + 3, y)[x] = ly * v;
+            const double a = u[x], b = v[x];
+            update(0, x, a); update(1, x, a*a);
+            update(2, x, b); update(3, x, b*b);
+        }
+        for (int k = 0; k < 3; ++k) {
+            const float *guide = yc[k]->row(y);
+            const int base = 4 + 4*k;
+            for (int x = 0; x < width; ++x) {
+                const double a = guide[x];
+                update(base, x, a); update(base + 1, x, a*a);
+                update(base + 2, x, a*u[x]); update(base + 3, x, a*v[x]);
             }
-            m.degradedLuma.row(y)[x] = median3(
-                yc[0]->row(y)[x], yc[1]->row(y)[x], yc[2]->row(y)[x]);
         }
-        for (int k = 0; k < momentCount; ++k) {
-            double *dst = column(k);
-            const double *src = ringPlane(k, y);
-            int x = 0;
-            for (; x + 4 <= width; x += 4)
-                _mm256_storeu_pd(dst + x, _mm256_add_pd(
-                    _mm256_loadu_pd(dst + x), _mm256_loadu_pd(src + x)));
-            for (; x < width; ++x)
-                dst[x] += src[x];
-        }
-    };
-    auto removeRow = [&](int y) {
-        for (int k = 0; k < momentCount; ++k) {
-            double *dst = column(k);
-            const double *src = ringPlane(k, y);
-            int x = 0;
-            for (; x + 4 <= width; x += 4)
-                _mm256_storeu_pd(dst + x, _mm256_sub_pd(
-                    _mm256_loadu_pd(dst + x), _mm256_loadu_pd(src + x)));
-            for (; x < width; ++x)
-                dst[x] -= src[x];
-        }
+        if constexpr (!remove) affineMedianRow(yc, y, m.degradedLuma);
     };
 
     auto consume = [&](int x, int y, int count, const double *sum) {
@@ -906,90 +1449,88 @@ void affineFixed5Avx2(const Plane &cb, const Plane &cr,
         m.g.row(y)[x] = float((qsum / 3.0) * stability * chromaSignal);
     };
 
-    auto consume4 = [&](int x, int y, int count,
-                        const double (&sum)[momentCount][4]) {
-        const __m256d zero = _mm256_setzero_pd();
-        const __m256d one = _mm256_set1_pd(1.0);
-        const __m256d inverseCount = _mm256_set1_pd(1.0 / count);
-        const __m256d meanU = _mm256_mul_pd(_mm256_load_pd(sum[0]), inverseCount);
-        const __m256d meanV = _mm256_mul_pd(_mm256_load_pd(sum[2]), inverseCount);
-        const __m256d varU = _mm256_max_pd(zero, _mm256_sub_pd(
-            _mm256_mul_pd(_mm256_load_pd(sum[1]), inverseCount),
-            _mm256_mul_pd(meanU, meanU)));
-        const __m256d varV = _mm256_max_pd(zero, _mm256_sub_pd(
-            _mm256_mul_pd(_mm256_load_pd(sum[3]), inverseCount),
-            _mm256_mul_pd(meanV, meanV)));
-        const __m128 rangeU = _mm_sub_ps(
-            _mm_loadu_ps(m.mxU.row(y) + x), _mm_loadu_ps(m.mnU.row(y) + x));
-        const __m128 rangeV = _mm_sub_ps(
-            _mm_loadu_ps(m.mxV.row(y) + x), _mm_loadu_ps(m.mnV.row(y) + x));
-        _mm_storeu_ps(m.rng.row(y) + x, _mm_max_ps(rangeU, rangeV));
+    auto consumeVector = [&](int x, int y, int count, const double (&sum)[momentCount][kDoubles]) {
+        const DoubleVec zero = hn::Zero(dd);
+        const DoubleVec one = hn::Set(dd, 1.0);
+        const DoubleVec inverseCount = hn::Set(dd, 1.0 / count);
+        const DoubleVec meanU = hn::Mul(hn::LoadU(dd, sum[0]), inverseCount);
+        const DoubleVec meanV = hn::Mul(hn::LoadU(dd, sum[2]), inverseCount);
+        const DoubleVec varU =
+            hn::Max(zero, hn::Sub(hn::Mul(hn::LoadU(dd, sum[1]), inverseCount), hn::Mul(meanU, meanU)));
+        const DoubleVec varV =
+            hn::Max(zero, hn::Sub(hn::Mul(hn::LoadU(dd, sum[3]), inverseCount), hn::Mul(meanV, meanV)));
+        const hn::Vec<decltype(dh)> rangeU =
+            hn::Sub(hn::LoadU(dh, m.mxU.row(y) + x), hn::LoadU(dh, m.mnU.row(y) + x));
+        const hn::Vec<decltype(dh)> rangeV =
+            hn::Sub(hn::LoadU(dh, m.mxV.row(y) + x), hn::LoadU(dh, m.mnV.row(y) + x));
+        hn::StoreU(hn::Max(rangeU, rangeV), dh, m.rng.row(y) + x);
 
-        __m256d q[3], slopeU[3], slopeV[3];
-        const __m256d chromaVariance = _mm256_add_pd(varU, varV);
+        DoubleVec q[3], slopeU[3], slopeV[3];
+        const DoubleVec chromaVariance = hn::Add(varU, varV);
+        // Compared with the sparse case the dense pass rolls through
+        // the full image height. At most 8192 column operations of
+        // magnitude <=20 each add <=2^-49 absolute error. After dividing
+        // five such columns by 25, each second moment differs by <4e-12
+        // and each mean by <2e-12. Allow 4e-11 on (co)variances including
+        // fitPatch rounding, and retain all scalar and clipped boundaries.
+        const auto needed = hn::Sub(hn::Mul(chromaVariance, hn::Set(dd, .91)), hn::Set(dd, 1.e-10));
+        auto candidate = hn::Gt(zero, one);
         for (int k = 0; k < 3; ++k) {
             const int base = 4 + 4 * k;
-            const __m256d meanY = _mm256_mul_pd(
-                _mm256_load_pd(sum[base]), inverseCount);
-            const __m256d varY = _mm256_max_pd(zero, _mm256_sub_pd(
-                _mm256_mul_pd(_mm256_load_pd(sum[base + 1]), inverseCount),
-                _mm256_mul_pd(meanY, meanY)));
-            const __m256d covU = _mm256_sub_pd(
-                _mm256_mul_pd(_mm256_load_pd(sum[base + 2]), inverseCount),
-                _mm256_mul_pd(meanY, meanU));
-            const __m256d covV = _mm256_sub_pd(
-                _mm256_mul_pd(_mm256_load_pd(sum[base + 3]), inverseCount),
-                _mm256_mul_pd(meanY, meanV));
-            const __m256d regularizedY = _mm256_add_pd(varY, _mm256_set1_pd(eps));
-            const __m256d minimumSlope = _mm256_set1_pd(-16.0);
-            const __m256d maximumSlope = _mm256_set1_pd(16.0);
-            slopeU[k] = _mm256_max_pd(minimumSlope, _mm256_min_pd(
-                maximumSlope, _mm256_div_pd(covU, regularizedY)));
-            slopeV[k] = _mm256_max_pd(minimumSlope, _mm256_min_pd(
-                maximumSlope, _mm256_div_pd(covV, regularizedY)));
-            const __m256d numerator = _mm256_add_pd(
-                _mm256_mul_pd(covU, covU), _mm256_mul_pd(covV, covV));
-            const __m256d denominator = _mm256_mul_pd(
-                regularizedY,
-                _mm256_add_pd(chromaVariance, _mm256_set1_pd(eps)));
-            q[k] = _mm256_max_pd(zero, _mm256_min_pd(
-                one, _mm256_div_pd(numerator, denominator)));
+            const DoubleVec meanY = hn::Mul(hn::LoadU(dd, sum[base]), inverseCount);
+            const DoubleVec varY = hn::Max(
+                zero, hn::Sub(hn::Mul(hn::LoadU(dd, sum[base + 1]), inverseCount), hn::Mul(meanY, meanY)));
+            const DoubleVec covU =
+                hn::Sub(hn::Mul(hn::LoadU(dd, sum[base + 2]), inverseCount), hn::Mul(meanY, meanU));
+            const DoubleVec covV =
+                hn::Sub(hn::Mul(hn::LoadU(dd, sum[base + 3]), inverseCount), hn::Mul(meanY, meanV));
+            const DoubleVec regularizedY = hn::Add(varY, hn::Set(dd, eps));
+            const DoubleVec minimumSlope = hn::Set(dd, -16.0);
+            const DoubleVec maximumSlope = hn::Set(dd, 16.0);
+            slopeU[k] = hn::Max(minimumSlope, hn::Min(maximumSlope, hn::Div(covU, regularizedY)));
+            slopeV[k] = hn::Max(minimumSlope, hn::Min(maximumSlope, hn::Div(covV, regularizedY)));
+            const DoubleVec numerator = hn::Add(hn::Mul(covU, covU), hn::Mul(covV, covV));
+            candidate = hn::Or(candidate, hn::Ge(numerator,
+                hn::Mul(needed, hn::Add(varY, hn::Set(dd, 1.e-6)))));
+            const DoubleVec denominator = hn::Mul(regularizedY, hn::Add(chromaVariance, hn::Set(dd, eps)));
+            q[k] = hn::Max(zero, hn::Min(one, hn::Div(numerator, denominator)));
         }
-        auto medianVector = [](__m256d a, __m256d b, __m256d c) {
-            const __m256d minimum = _mm256_min_pd(a, _mm256_min_pd(b, c));
-            const __m256d maximum = _mm256_max_pd(a, _mm256_max_pd(b, c));
-            return _mm256_sub_pd(_mm256_sub_pd(_mm256_add_pd(a, b), minimum),
-                                 _mm256_sub_pd(maximum, c));
+        if (!m.possibleFit.empty() && count == 25) {
+            const auto valid = hn::And(candidate, hn::Gt(chromaVariance, hn::Set(dd, 6.e-11)));
+            uint8_t bits[8];
+            hn::StoreMaskBits(dd, valid, bits);
+            uint8_t *out = m.possibleFit.data() + size_t(y) * width + x;
+            for (int i = 0; i < kDoubles; ++i) out[i] = (bits[0] >> i) & 1;
+        }
+        auto medianVector = [](DoubleVec a, DoubleVec b, DoubleVec c) {
+            const DoubleVec minimum = hn::Min(a, hn::Min(b, c));
+            const DoubleVec maximum = hn::Max(a, hn::Max(b, c));
+            return hn::Sub(hn::Sub(hn::Add(a, b), minimum), hn::Sub(maximum, c));
         };
-        _mm_storeu_ps(m.aU.row(y) + x, _mm256_cvtpd_ps(
-            medianVector(slopeU[0], slopeU[1], slopeU[2])));
-        _mm_storeu_ps(m.aV.row(y) + x, _mm256_cvtpd_ps(
-            medianVector(slopeV[0], slopeV[1], slopeV[2])));
+        hn::StoreU(hn::DemoteTo(dh, medianVector(slopeU[0], slopeU[1], slopeU[2])), dh, m.aU.row(y) + x);
+        hn::StoreU(hn::DemoteTo(dh, medianVector(slopeV[0], slopeV[1], slopeV[2])), dh, m.aV.row(y) + x);
 
-        const __m256d qsum = _mm256_add_pd(_mm256_add_pd(q[0], q[1]), q[2]);
-        const __m256d qmax = _mm256_max_pd(q[0], _mm256_max_pd(q[1], q[2]));
-        const __m256d qmin = _mm256_min_pd(q[0], _mm256_min_pd(q[1], q[2]));
-        const __m256d stability = _mm256_blendv_pd(
-            zero, _mm256_div_pd(qmin, qmax),
-            _mm256_cmp_pd(qmax, _mm256_set1_pd(1e-9), _CMP_GT_OQ));
-        const __m256d chromaSignal = _mm256_div_pd(
-            chromaVariance, _mm256_add_pd(chromaVariance, _mm256_set1_pd(epsSig)));
-        const __m256d confidence = _mm256_mul_pd(
-            _mm256_mul_pd(qsum, _mm256_set1_pd(1.0 / 3.0)),
-            _mm256_mul_pd(stability, chromaSignal));
-        _mm_storeu_ps(m.g.row(y) + x, _mm256_cvtpd_ps(confidence));
+        const DoubleVec qsum = hn::Add(hn::Add(q[0], q[1]), q[2]);
+        const DoubleVec qmax = hn::Max(q[0], hn::Max(q[1], q[2]));
+        const DoubleVec qmin = hn::Min(q[0], hn::Min(q[1], q[2]));
+        const DoubleVec stability =
+            hn::IfThenElse(hn::Gt(qmax, hn::Set(dd, 1e-9)), hn::Div(qmin, qmax), zero);
+        const DoubleVec chromaSignal = hn::Div(chromaVariance, hn::Add(chromaVariance, hn::Set(dd, epsSig)));
+        const DoubleVec confidence =
+            hn::Mul(hn::Mul(qsum, hn::Set(dd, 1.0 / 3.0)), hn::Mul(stability, chromaSignal));
+        hn::StoreU(hn::DemoteTo(dh, confidence), dh, m.g.row(y) + x);
     };
 
     for (int y = 0; y < height; ++y) {
         const int top = std::max(0, y - 2);
         const int bottom = std::min(height - 1, y + 2);
         while (currentTop < top)
-            removeRow(currentTop++);
+            updateRow(currentTop++, std::true_type{});
         while (currentBottom < bottom)
-            addRow(++currentBottom);
+            updateRow(++currentBottom, std::false_type{});
         const int verticalCount = bottom - top + 1;
 
-        alignas(32) double sums[momentCount][4];
+        alignas(32) double sums[momentCount][kDoubles];
         int x = 0;
         for (; x < std::min(2, width); ++x) {
             double one[momentCount]{};
@@ -998,17 +1539,16 @@ void affineFixed5Avx2(const Plane &cb, const Plane &cr,
                     one[k] += column(k)[sx];
             consume(x, y, (std::min(width - 1, x + 2) + 1) * verticalCount, one);
         }
-        for (; x + 3 <= width - 3; x += 4) {
+        for (; x + kDoubles <= width - 2; x += kDoubles) {
             for (int k = 0; k < momentCount; ++k) {
                 const double *c = column(k) + x;
-                __m256d value = _mm256_add_pd(
-                    _mm256_loadu_pd(c - 2), _mm256_loadu_pd(c - 1));
-                value = _mm256_add_pd(value, _mm256_loadu_pd(c));
-                value = _mm256_add_pd(value, _mm256_loadu_pd(c + 1));
-                value = _mm256_add_pd(value, _mm256_loadu_pd(c + 2));
-                _mm256_store_pd(sums[k], value);
+                DoubleVec value = hn::Add(hn::LoadU(dd, c - 2), hn::LoadU(dd, c - 1));
+                value = hn::Add(value, hn::LoadU(dd, c));
+                value = hn::Add(value, hn::LoadU(dd, c + 1));
+                value = hn::Add(value, hn::LoadU(dd, c + 2));
+                hn::StoreU(value, dd, sums[k]);
             }
-            consume4(x, y, 5 * verticalCount, sums);
+            consumeVector(x, y, 5 * verticalCount, sums);
         }
         for (; x < width; ++x) {
             double one[momentCount]{};
@@ -1023,6 +1563,81 @@ void affineFixed5Avx2(const Plane &cb, const Plane &cr,
 }
 #endif
 
+// Both affine paths can rule out a fit only on complete 5x5 windows.
+// Their rounding bounds assume that both chroma planes and the three
+// guides used by fitPatch have finite samples of magnitude at most two.
+static bool boundedGuide(const Plane &plane) {
+    for (int y = 0; y < plane.h; ++y) {
+        const float *p = plane.row(y);
+        int x = 0;
+#if LGCR_SIMD
+        for (; x + kLanes <= plane.w; x += kLanes)
+            if (!hn::AllTrue(df, hn::Le(hn::Abs(hn::LoadU(df, p+x)), hn::Set(df, 2.f)))) return false;
+#endif
+        for (; x < plane.w; ++x) if (!(std::abs(p[x]) <= 2.f)) return false;
+    }
+    return true;
+}
+
+#if LGCR_TENSOR_GATHER
+// Keep the sparse scalar order. GCC contracts the scaled raw moment
+// with subtraction of the rounded product of means. Slopes are rounded
+// to float before median3, unlike the dense rolling implementation.
+static inline void consumeSparseBlock(const double *sums, int x, int y, int count,
+                                      double eps, double epsSig, AffineMaps &m) {
+    const auto zero = hn::Zero(dd), one = hn::Set(dd, 1.);
+    const auto inv = hn::Set(dd, 1. / count);
+    auto sum = [&](int i) { return hn::LoadU(dd, sums + i * kDoubles); };
+    auto mean = [&](int i) { return hn::Mul(sum(i), inv); };
+    auto cov = [&](int i, DoubleVec a, DoubleVec b) {
+        return hn::MulSub(sum(i), inv, hn::Mul(a, b));
+    };
+    const auto u = mean(0), v = mean(2);
+    const auto variance = hn::Add(hn::Max(cov(1, u, u), zero), hn::Max(cov(3, v, v), zero));
+    const auto needed = hn::MulSub(hn::Set(dd, .93), variance, hn::Set(dd, 7e-11));
+    auto candidate = hn::Gt(zero, one);
+    DoubleVec q[3];
+    hn::Vec<decltype(dh)> slopeU[3], slopeV[3];
+    for (int k = 0; k < 3; ++k) {
+        const int i = 4 + 4 * k;
+        const auto z = mean(i), varY = hn::Max(cov(i + 1, z, z), zero);
+        const auto cu = cov(i + 2, z, u), cv = cov(i + 3, z, v);
+        const auto denom = hn::Add(varY, hn::Set(dd, eps));
+        auto slope = [&](DoubleVec c) {
+            const auto r = hn::Div(c, denom);
+            return hn::DemoteTo(dh, hn::Max(hn::Set(dd, -16.), hn::Min(hn::Set(dd, 16.), r)));
+        };
+        slopeU[k] = slope(cu);
+        slopeV[k] = slope(cv);
+        const auto cov2 = hn::MulAdd(cu, cu, hn::Mul(cv, cv));
+        candidate = hn::Or(candidate, hn::Ge(cov2, hn::Mul(needed, hn::Add(varY, hn::Set(dd, 1e-6)))));
+        const auto ratio = hn::Div(cov2, hn::Mul(denom, hn::Add(variance, hn::Set(dd, eps))));
+        q[k] = hn::Max(zero, hn::Min(one, ratio));
+    }
+    if (!m.possibleFit.empty()) {
+        uint8_t bits[8];
+        hn::StoreMaskBits(dd, hn::And(candidate, hn::Gt(variance, hn::Set(dd, 9e-11))), bits);
+        auto *dst = m.possibleFit.data() + size_t(y) * m.g.w + x;
+        for (int i = 0; i < kDoubles; ++i) dst[i] = count != 25 || ((bits[0] >> i) & 1);
+    }
+    auto median = [](const auto &a) {
+        const auto total = hn::Add(hn::Add(a[0], a[1]), a[2]);
+        const auto lo = hn::Min(a[2], hn::Min(a[1], a[0]));
+        const auto hi = hn::Max(a[2], hn::Max(a[1], a[0]));
+        return hn::Sub(hn::Sub(total, lo), hi);
+    };
+    hn::StoreU(median(slopeU), dh, m.aU.row(y) + x);
+    hn::StoreU(median(slopeV), dh, m.aV.row(y) + x);
+    const auto qmax = hn::Max(q[2], hn::Max(q[1], q[0]));
+    const auto qmin = hn::Min(q[2], hn::Min(q[1], q[0]));
+    const auto stable = hn::Gt(qmax, hn::Set(dd, 1e-9));
+    const auto stability = hn::IfThenElseZero(stable, hn::Div(qmin, hn::IfThenElse(stable, qmax, one)));
+    const auto signal = hn::Div(variance, hn::Add(variance, hn::Set(dd, epsSig)));
+    const auto avg = hn::Div(hn::Add(hn::Add(q[0], q[1]), q[2]), hn::Set(dd, 3.));
+    hn::StoreU(hn::DemoteTo(dh, hn::Mul(hn::Mul(avg, stability), signal)), dh, m.g.row(y) + x);
+}
+#endif
+
 void affineSparseFixed5(const Plane &cb, const Plane &cr,
                         const std::array<const Plane *, 3> &yc,
                         double eps, double epsSig, const SparseWorkset &workset,
@@ -1031,20 +1646,32 @@ void affineSparseFixed5(const Plane &cb, const Plane &cr,
     const int width = cb.w, height = cb.h;
     const auto functionStart = std::chrono::steady_clock::now();
     uint64_t consumeNs = 0;
-    std::vector<std::array<double, momentCount>> rowSums(width);
+    std::vector<double> rowSums(size_t(width) * momentCount);
+    auto row = [&](int x) { return rowSums.data() + size_t(x) * momentCount; };
     std::vector<int> counts(width);
     struct Hull { float minU, maxU, minV, maxV; };
     std::vector<Hull> hulls(width);
 
     for (int y = 0; y < height; ++y) {
+        // The workset covers both bilinear taps at every active output.
+        // SIMD loads start at the first tap and can read past the end of
+        // a span. Initialize only this lookahead, never the whole gap.
+#if LGCR_SIMD
+        for (size_t i = workset.chromaRowOffsets[y]; i < workset.chromaRowOffsets[y + 1]; ++i) {
+            const int end = workset.chromaSpans[i].end;
+            const int count = std::min(kLanes - 1, width - end);
+            for (Plane *p : {&m.aU, &m.aV, &m.g, &m.mnU, &m.mxU, &m.mnV, &m.mxV, &m.rng})
+                std::fill_n(p->row(y) + end, count, 0.f);
+        }
+#endif
         for (size_t spanIndex = workset.chromaRowOffsets[y];
              spanIndex < workset.chromaRowOffsets[y + 1]; ++spanIndex) {
             const SparseSpan span = workset.chromaSpans[spanIndex];
-            for (int x = span.begin; x < span.end; ++x) {
-                auto &sum = rowSums[x];
-                sum.fill(0.0);
-                const int top = std::max(0, y - 2);
-                const int bottom = std::min(height - 1, y + 2);
+            const int top = std::max(0, y - 2);
+            const int bottom = std::min(height - 1, y + 2);
+            auto scalar = [&](int x) {
+                auto *sum = row(x);
+                std::fill_n(sum, momentCount, 0.0);
                 const int left = std::max(0, x - 2);
                 const int right = std::min(width - 1, x + 2);
                 Hull hull{cb.row(top)[left], cb.row(top)[left],
@@ -1070,15 +1697,118 @@ void affineSparseFixed5(const Plane &cb, const Plane &cr,
                 }
                 counts[x] = (right - left + 1) * (bottom - top + 1);
                 hulls[x] = hull;
+            };
+            int x = span.begin;
+            for (; x < std::min(2, span.end); ++x) scalar(x);
+#if LGCR_SIMD
+            // Vectorize across independent windows. Each lane still visits
+            // all 25 taps in raster order, including on partially active rows.
+            // On AVX2 a partial group can extend into the inactive gap in
+            // private scratch. NEON keeps scalar tails for signed-zero ties.
+            const int stop = kLanes == 8 ? width - 2 : std::min(span.end, width - 2);
+            for (; x < span.end && x + kDoubles <= stop; x += kDoubles) {
+                // Eight moment accumulators per pass fit alongside the
+                // hull and inputs in the 16 AVX2 registers. Reload U/V in
+                // the second pass, preserving raster order for each sum.
+                auto save = [&](int first, const DoubleVec *sum) {
+#if LGCR_TENSOR_GATHER
+                    // Only complete groups have a private block. Keep the
+                    // scalar layout for tails that extend into another span.
+                    if (x + kDoubles <= span.end) {
+                        for (int k = 0; k < 8; ++k)
+                            hn::StoreU(sum[k], dd, row(x) + (first + k) * kDoubles);
+                        return;
+                    }
+#endif
+                    for (int k = 0; k < 8; ++k) {
+                        double tmp[kDoubles];
+                        hn::StoreU(sum[k], dd, tmp);
+                        for (int i = 0; i < kDoubles; ++i) row(x+i)[first+k] = tmp[i];
+                    }
+                };
+                DoubleVec sums[8];
+                for (auto &z : sums) z = hn::Zero(dd);
+                auto loU = hn::LoadU(dh, cb.row(top) + x - 2), hiU = loU;
+                auto loV = hn::LoadU(dh, cr.row(top) + x - 2), hiV = loV;
+                for (int py = top; py <= bottom; ++py) {
+                    const auto *ru = cb.row(py), *rv = cr.row(py), *ry = yc[0]->row(py);
+                    for (int px = x - 2; px <= x + 2; ++px) {
+                        const auto uf = hn::LoadU(dh, ru + px);
+                        const auto vf = hn::LoadU(dh, rv + px);
+                        loU = hn::Min(uf, loU); hiU = hn::Max(uf, hiU);
+                        loV = hn::Min(vf, loV); hiV = hn::Max(vf, hiV);
+                        const auto u = hn::PromoteTo(dd, uf), v = hn::PromoteTo(dd, vf);
+                        const auto z = hn::PromoteTo(dd, hn::LoadU(dh, ry + px));
+                        sums[0] = hn::Add(sums[0], u);
+                        sums[1] = hn::MulAdd(u, u, sums[1]);
+                        sums[2] = hn::Add(sums[2], v);
+                        sums[3] = hn::MulAdd(v, v, sums[3]);
+                        sums[4] = hn::Add(sums[4], z);
+                        sums[5] = hn::MulAdd(z, z, sums[5]);
+                        sums[6] = hn::MulAdd(z, u, sums[6]);
+                        sums[7] = hn::MulAdd(z, v, sums[7]);
+                    }
+                }
+                save(0, sums);
+#if LGCR_TENSOR_GATHER
+                if (x + kDoubles <= span.end) {
+                    counts[x] = 5 * (bottom - top + 1);
+                    hn::StoreU(loU, dh, m.mnU.row(y) + x);
+                    hn::StoreU(hiU, dh, m.mxU.row(y) + x);
+                    hn::StoreU(loV, dh, m.mnV.row(y) + x);
+                    hn::StoreU(hiV, dh, m.mxV.row(y) + x);
+                    hn::StoreU(hn::Max(hn::Sub(hiV, loV), hn::Sub(hiU, loU)), dh, m.rng.row(y) + x);
+                } else
+#endif
+                {
+                    float a[kDoubles], b[kDoubles], c[kDoubles], e[kDoubles];
+                    hn::StoreU(loU, dh, a); hn::StoreU(hiU, dh, b);
+                    hn::StoreU(loV, dh, c); hn::StoreU(hiV, dh, e);
+                    for (int i = 0; i < kDoubles; ++i) {
+                        counts[x+i] = 5 * (bottom - top + 1);
+                        hulls[x+i] = {a[i], b[i], c[i], e[i]};
+                    }
+                }
+
+                for (auto &z : sums) z = hn::Zero(dd);
+                for (int py = top; py <= bottom; ++py) {
+                    const auto *ru = cb.row(py), *rv = cr.row(py);
+                    const auto *g0 = yc[1]->row(py), *g1 = yc[2]->row(py);
+                    for (int px = x - 2; px <= x + 2; ++px) {
+                        const auto u = hn::PromoteTo(dd, hn::LoadU(dh, ru + px));
+                        const auto v = hn::PromoteTo(dd, hn::LoadU(dh, rv + px));
+                        const auto p = hn::PromoteTo(dd, hn::LoadU(dh, g0 + px));
+                        const auto q = hn::PromoteTo(dd, hn::LoadU(dh, g1 + px));
+                        sums[0] = hn::Add(sums[0], p);
+                        sums[1] = hn::MulAdd(p, p, sums[1]);
+                        sums[2] = hn::MulAdd(p, u, sums[2]);
+                        sums[3] = hn::MulAdd(p, v, sums[3]);
+                        sums[4] = hn::Add(sums[4], q);
+                        sums[5] = hn::MulAdd(q, q, sums[5]);
+                        sums[6] = hn::MulAdd(q, u, sums[6]);
+                        sums[7] = hn::MulAdd(q, v, sums[7]);
+                    }
+                }
+                save(8, sums);
             }
+#endif
+            for (; x < span.end; ++x) scalar(x);
         }
 
-        const auto consumeStart = std::chrono::steady_clock::now();
+        using Clock = std::chrono::steady_clock;
+        const auto consumeStart = metrics ? Clock::now() : Clock::time_point{};
         for (size_t spanIndex = workset.chromaRowOffsets[y];
              spanIndex < workset.chromaRowOffsets[y + 1]; ++spanIndex) {
             const SparseSpan span = workset.chromaSpans[spanIndex];
             for (int x = span.begin; x < span.end; ++x) {
-                const auto &sum = rowSums[x];
+#if LGCR_TENSOR_GATHER
+                if (x >= 2 && x + kDoubles <= std::min(span.end, width - 2)) {
+                    consumeSparseBlock(row(x), x, y, counts[x], eps, epsSig, m);
+                    x += kDoubles - 1;
+                    continue;
+                }
+#endif
+                const auto *sum = row(x);
                 const double inverseCount = 1.0 / counts[x];
                 const double meanU = sum[0] * inverseCount;
                 const double meanV = sum[2] * inverseCount;
@@ -1092,6 +1822,20 @@ void affineSparseFixed5(const Plane &cb, const Plane &cr,
                 m.rng.row(y)[x] = std::max(
                     hull.maxU - hull.minU, hull.maxV - hull.minV);
 
+                // For |input| <= 2, products are exact in double. Each of
+                // the <=100 column updates has magnitude <=24. Across <=195
+                // horizontal updates of magnitude <=100, removed columns
+                // cancel exactly in the error sum. Only five column errors
+                // remain. Thus the sum error is < 5e-12, and the differences
+                // in normalized variances and covariances are < 1e-11.
+                // The 0.04 error cutoff in fitPatch requires at least one
+                // guide with (covU^2 + covV^2)/(varY + 1e-6) > .96*vc - 4e-11.
+                // For N = covU^2 + covV^2 from the affine pass, Young's
+                // inequality bounds the fit numerator by 1.01*N + 202*(1e-11)^2.
+                // The relaxed cutoff also covers rounding in varY and vc.
+                const double variance = varU + varV;
+                const double needed = 0.93 * variance - 7e-11;
+                bool candidate = counts[x] != 25;
                 double q[3], slopeU[3], slopeV[3];
                 for (int k = 0; k < 3; ++k) {
                     const int base = 4 + 4 * k;
@@ -1102,11 +1846,15 @@ void affineSparseFixed5(const Plane &cb, const Plane &cr,
                     const double covV = sum[base + 3] * inverseCount - meanY * meanV;
                     slopeU[k] = std::clamp(covU / (varY + eps), -16.0, 16.0);
                     slopeV[k] = std::clamp(covV / (varY + eps), -16.0, 16.0);
+                    const double cov2 = covU * covU + covV * covV;
+                    candidate |= cov2 >= needed * (varY + 1e-6);
                     q[k] = std::clamp(
-                        (covU * covU + covV * covV) /
+                        cov2 /
                             ((varY + eps) * (varU + varV + eps)),
                         0.0, 1.0);
                 }
+                if (!m.possibleFit.empty())
+                    m.possibleFit[size_t(y)*width+x] = candidate && (counts[x] != 25 || variance > 9e-11);
                 m.aU.row(y)[x] = median3(
                     float(slopeU[0]), float(slopeU[1]), float(slopeU[2]));
                 m.aV.row(y)[x] = median3(
@@ -1156,12 +1904,18 @@ public:
         }
     }
 
-    void push(int y, const float *row) {
-        if (levels_.empty()) {
-            std::copy_n(row, width_, output_.row(y));
-            return;
-        }
-        pushLevel(0, y, row);
+    // With radius s, input y completes the window for output y-s.
+    // Its oldest tap is y-2*s, so writing y into a ring of 2*s+1 rows
+    // before commit cannot overwrite a sample still in use.
+    // Shorter images fit in the ring without wrapping.
+    float *inputRow(int y) {
+        if (levels_.empty()) return output_.row(y);
+        auto &ring = levels_.front().ring;
+        return ring.row(y % ring.h);
+    }
+
+    void commit(int y) {
+        if (!levels_.empty()) pushLevel(0, y, nullptr);
     }
 
     void finish() {
@@ -1186,7 +1940,7 @@ private:
 
     void pushLevel(size_t level, int y, const float *row) {
         Level &state = levels_[level];
-        std::copy_n(row, width_, state.ring.row(y % state.ring.h));
+        if (row) std::copy_n(row, width_, state.ring.row(y % state.ring.h));
         state.received = y + 1;
         while (state.emitted + state.step < state.received)
             emit(level, state.emitted++);
@@ -1202,15 +1956,14 @@ private:
         float *target = level + 1 == levels_.size()
             ? output_.row(y) : state.scratch.row(0);
         int x = 0;
-#ifdef __AVX2__
-        const __m256 quarter = _mm256_set1_ps(0.25f);
-        const __m256 half = _mm256_set1_ps(0.5f);
-        for (; x + 8 <= width_; x += 8) {
-            const __m256 upper = _mm256_mul_ps(quarter, _mm256_loadu_ps(top + x));
-            const __m256 center = _mm256_mul_ps(half, _mm256_loadu_ps(middle + x));
-            const __m256 lower = _mm256_mul_ps(quarter, _mm256_loadu_ps(bottom + x));
-            _mm256_storeu_ps(target + x,
-                             _mm256_add_ps(_mm256_add_ps(upper, center), lower));
+#if LGCR_SIMD
+        const FloatVec quarter = hn::Set(df, 0.25f);
+        const FloatVec half = hn::Set(df, 0.5f);
+        for (; x + kLanes <= width_; x += kLanes) {
+            const FloatVec upper = hn::Mul(quarter, hn::LoadU(df, top + x));
+            const FloatVec center = hn::Mul(half, hn::LoadU(df, middle + x));
+            const FloatVec lower = hn::Mul(quarter, hn::LoadU(df, bottom + x));
+            hn::StoreU(hn::Add(hn::Add(upper, center), lower), df, target + x);
         }
 #endif
         for (; x < width_; ++x)
@@ -1226,77 +1979,75 @@ private:
 };
 
 struct DetailRowPipeline {
-    DetailRowPipeline(const Plane &source, double rw, double rh, Plane &output)
-        : y(source), xLevels(nyquistLevels(rw)), horizontal0(source.w, 1),
-          horizontal1(source.w, 1),
-          vertical(source.w, source.h, nyquistLevels(rh), output) {}
+    DetailRowPipeline(const Plane &source, double rw, double rh, Plane &output, bool profile)
+        : y(source), xLevels(nyquistLevels(rw)), horizontal0(xLevels ? source.w : 0, 1),
+          horizontal1(xLevels > 1 ? source.w : 0, 1),
+          vertical(source.w, source.h, nyquistLevels(rh), output), profile(profile) {}
 
     static void consume(void *opaque, int py, const float *reconstructed) {
         static_cast<DetailRowPipeline *>(opaque)->consume(py, reconstructed);
     }
 
     void consume(int py, const float *reconstructed) {
-        float *detail = horizontal0.row(0);
+        float *staged = vertical.inputRow(py);
+        float *detail = xLevels ? horizontal0.row(0) : staged;
         const float *source = y.row(py);
         int px = 0;
-#ifdef __AVX2__
-        for (; px + 8 <= y.w; px += 8)
-            _mm256_storeu_ps(detail + px, _mm256_sub_ps(
-                _mm256_loadu_ps(source + px),
-                _mm256_loadu_ps(reconstructed + px)));
+#if LGCR_SIMD
+        for (; px + kLanes <= y.w; px += kLanes)
+            hn::StoreU(hn::Sub(hn::LoadU(df, source + px), hn::LoadU(df, reconstructed + px)), df,
+                       detail + px);
 #endif
         for (; px < y.w; ++px)
             detail[px] = source[px] - reconstructed[px];
 
-        const auto nyquistStart = std::chrono::steady_clock::now();
+        const auto nyquistStart = profile ? Clock::now() : Clock::time_point{};
         for (int pass = 0; pass < xLevels; ++pass) {
             const int step = 1 << pass;
             const float *current = horizontal0.row(0);
-            float *next = horizontal1.row(0);
+            float *next = pass + 1 == xLevels ? staged : horizontal1.row(0);
             int x = 0;
             for (; x < std::min(step, y.w); ++x)
                 next[x] = 0.25f * current[std::max(0, x - step)] +
                           0.5f * current[x] +
                           0.25f * current[std::min(y.w - 1, x + step)];
-#ifdef __AVX2__
-            const __m256 quarter = _mm256_set1_ps(0.25f);
-            const __m256 half = _mm256_set1_ps(0.5f);
-            for (; x + 8 <= y.w - step; x += 8) {
-                const __m256 left = _mm256_mul_ps(
-                    quarter, _mm256_loadu_ps(current + x - step));
-                const __m256 center = _mm256_mul_ps(
-                    half, _mm256_loadu_ps(current + x));
-                const __m256 right = _mm256_mul_ps(
-                    quarter, _mm256_loadu_ps(current + x + step));
-                _mm256_storeu_ps(next + x,
-                                 _mm256_add_ps(_mm256_add_ps(left, center), right));
+#if LGCR_SIMD
+            const FloatVec quarter = hn::Set(df, 0.25f);
+            const FloatVec half = hn::Set(df, 0.5f);
+            for (; x + kLanes <= y.w - step; x += kLanes) {
+                const FloatVec left = hn::Mul(quarter, hn::LoadU(df, current + x - step));
+                const FloatVec center = hn::Mul(half, hn::LoadU(df, current + x));
+                const FloatVec right = hn::Mul(quarter, hn::LoadU(df, current + x + step));
+                hn::StoreU(hn::Add(hn::Add(left, center), right), df, next + x);
             }
 #endif
             for (; x < y.w; ++x)
                 next[x] = 0.25f * current[std::max(0, x - step)] +
                           0.5f * current[x] +
                           0.25f * current[std::min(y.w - 1, x + step)];
-            horizontal0.swapOwnedStorage(horizontal1);
+            if (pass + 1 < xLevels) horizontal0.swapOwnedStorage(horizontal1);
         }
-        vertical.push(py, horizontal0.row(0));
-        nyquistNs += static_cast<uint64_t>(
+        vertical.commit(py);
+        if (profile) nyquistNs += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - nyquistStart).count());
     }
 
     void finish() {
-        const auto start = std::chrono::steady_clock::now();
+        const auto start = profile ? Clock::now() : Clock::time_point{};
         vertical.finish();
-        nyquistNs += static_cast<uint64_t>(
+        if (profile) nyquistNs += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - start).count());
     }
 
+    using Clock = std::chrono::steady_clock;
     const Plane &y;
     int xLevels = 0;
     Plane horizontal0;
     Plane horizontal1;
     VerticalNyquistPipeline vertical;
+    bool profile;
     uint64_t nyquistNs = 0;
 };
 
@@ -1314,20 +2065,16 @@ static Plane suppressSourceNyquist(Plane cur, double rw, double rh) {
             for (; x < std::min(step, cur.w); ++x)
                 next.at(x, y) = 0.25f * cur.at(x - step, y) + 0.5f * cur.at(x, y)
                               + 0.25f * cur.at(x + step, y);
-#ifdef __AVX2__
-            const __m256 quarter = _mm256_set1_ps(0.25f);
-            const __m256 half = _mm256_set1_ps(0.5f);
+#if LGCR_SIMD
+            const FloatVec quarter = hn::Set(df, 0.25f);
+            const FloatVec half = hn::Set(df, 0.5f);
             const float *source = cur.row(y);
             float *target = next.row(y);
-            for (; x + 8 <= cur.w - step; x += 8) {
-                const __m256 left = _mm256_mul_ps(
-                    quarter, _mm256_loadu_ps(source + x - step));
-                const __m256 center = _mm256_mul_ps(
-                    half, _mm256_loadu_ps(source + x));
-                const __m256 right = _mm256_mul_ps(
-                    quarter, _mm256_loadu_ps(source + x + step));
-                _mm256_storeu_ps(target + x,
-                                 _mm256_add_ps(_mm256_add_ps(left, center), right));
+            for (; x + kLanes <= cur.w - step; x += kLanes) {
+                const FloatVec left = hn::Mul(quarter, hn::LoadU(df, source + x - step));
+                const FloatVec center = hn::Mul(half, hn::LoadU(df, source + x));
+                const FloatVec right = hn::Mul(quarter, hn::LoadU(df, source + x + step));
+                hn::StoreU(hn::Add(hn::Add(left, center), right), df, target + x);
             }
 #endif
             for (; x < cur.w; ++x)
@@ -1344,15 +2091,14 @@ static Plane suppressSourceNyquist(Plane cur, double rw, double rh) {
             const float *bottom = cur.row(std::min(cur.h - 1, y + step));
             float *target = next.row(y);
             int x = 0;
-#ifdef __AVX2__
-            const __m256 quarter = _mm256_set1_ps(0.25f);
-            const __m256 half = _mm256_set1_ps(0.5f);
-            for (; x + 8 <= cur.w; x += 8) {
-                const __m256 upper = _mm256_mul_ps(quarter, _mm256_loadu_ps(top + x));
-                const __m256 center = _mm256_mul_ps(half, _mm256_loadu_ps(middle + x));
-                const __m256 lower = _mm256_mul_ps(quarter, _mm256_loadu_ps(bottom + x));
-                _mm256_storeu_ps(target + x,
-                                 _mm256_add_ps(_mm256_add_ps(upper, center), lower));
+#if LGCR_SIMD
+            const FloatVec quarter = hn::Set(df, 0.25f);
+            const FloatVec half = hn::Set(df, 0.5f);
+            for (; x + kLanes <= cur.w; x += kLanes) {
+                const FloatVec upper = hn::Mul(quarter, hn::LoadU(df, top + x));
+                const FloatVec center = hn::Mul(half, hn::LoadU(df, middle + x));
+                const FloatVec lower = hn::Mul(quarter, hn::LoadU(df, bottom + x));
+                hn::StoreU(hn::Add(hn::Add(upper, center), lower), df, target + x);
             }
 #endif
             for (; x < cur.w; ++x)
@@ -1399,7 +2145,8 @@ AffineMaps buildAffineMaps(const LGCRData *d, const Plane &y, const Plane &cb,
     // Candidate encoder degradations (unknown D: accept only stable conclusions).
     // buildGuideMaps already produced the exact box candidate for this geometry.
     std::array<Plane, 3> ownedCandidates;
-    std::array<Plane, 2> filteredCandidates;
+    std::array<Plane, 2> temporary;
+    auto &filteredCandidates = d->usesCompetingModels() ? m.guides : temporary;
     std::array<const Plane *, 3> yc{};
     if (guideMaps && guideMaps->lc.w == cw && guideMaps->lc.h == ch) {
         filteredCandidates = buildYcFilteredMaps(
@@ -1411,18 +2158,19 @@ AffineMaps buildAffineMaps(const LGCRData *d, const Plane &y, const Plane &cb,
         yc = {{&ownedCandidates[0], &ownedCandidates[1], &ownedCandidates[2]}};
     }
     m.degradedLuma = scratchPlane(scratch, cw, ch);
+    auto canPrune = [&] {
+        return d->usesCompetingModels() && d->soft && d->fallback && boundedGuide(cb) && boundedGuide(cr) &&
+               boundedGuide(*yc[0]) && boundedGuide(*yc[1]) && boundedGuide(*yc[2]);
+    };
     const bool sparseRoi = workset && workset->chromaWidth == cw &&
         workset->chromaHeight == ch && !workset->chromaDenseFallback();
     if (sparseRoi) {
-        for (Plane *plane : {&m.aU, &m.aV, &m.g, &m.mnU, &m.mxU,
-                             &m.mnV, &m.mxV, &m.rng})
-            plane->fill(0.0f);
+        if (canPrune())
+            m.possibleFit.resize(size_t(cw) * ch);
         {
             ScopedCpuTimer timer(metrics, CpuProfileSlot::AffineFinalizeMedian);
             for (int cy = 0; cy < ch; ++cy)
-                for (int cx = 0; cx < cw; ++cx)
-                    m.degradedLuma.row(cy)[cx] = median3(
-                        yc[0]->row(cy)[cx], yc[1]->row(cy)[cx], yc[2]->row(cy)[cx]);
+                affineMedianRow(yc, cy, m.degradedLuma);
         }
         {
             ScopedCpuTimer timer(metrics, CpuProfileSlot::AffineWindowMoments);
@@ -1431,17 +2179,10 @@ AffineMaps buildAffineMaps(const LGCRData *d, const Plane &y, const Plane &cb,
         return m;
     }
     const int r = 2;
-#ifdef __AVX2__
+#if LGCR_SIMD
     {
-        const auto start = std::chrono::steady_clock::now();
+        ScopedCpuTimer timer(metrics, CpuProfileSlot::AffineMinMaxPair);
         minMax5Pair<NativeBackend>(cb, cr, m.mnU, m.mxU, m.mnV, m.mxV);
-        if (metrics) {
-            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - start).count();
-            metrics->add(CpuProfileSlot::AffineMinMaxU, uint64_t(elapsed / 2));
-            metrics->add(CpuProfileSlot::AffineMinMaxV,
-                         uint64_t(elapsed - elapsed / 2));
-        }
     }
 #else
     {
@@ -1456,10 +2197,12 @@ AffineMaps buildAffineMaps(const LGCRData *d, const Plane &y, const Plane &cb,
     // U/V moments and all three degradation candidates share one rolling
     // window traversal. Working storage is O(width), not O(frame size).
     bool specialized = false;
-#ifdef __AVX2__
+#if LGCR_SIMD
     if (cw >= 8) {
         ScopedCpuTimer timer(metrics, CpuProfileSlot::AffineWindowMoments);
-        affineFixed5Avx2(cb, cr, yc, eps, epsSig, m);
+        if (ch <= 4096 && canPrune())
+            m.possibleFit.assign(size_t(cw) * ch, 1);
+        affineFixed5Simd(cb, cr, yc, eps, epsSig, m);
         specialized = true;
     }
 #endif
@@ -1518,25 +2261,29 @@ AffineMaps buildAffineMaps(const LGCRData *d, const Plane &y, const Plane &cb,
     if (!specialized) {
         ScopedCpuTimer timer(metrics, CpuProfileSlot::AffineFinalizeMedian);
         for (int cy = 0; cy < ch; ++cy)
-            for (int cx = 0; cx < cw; ++cx)
-                m.degradedLuma.row(cy)[cx] = median3(
-                    yc[0]->row(cy)[cx], yc[1]->row(cy)[cx], yc[2]->row(cy)[cx]);
+            affineMedianRow(yc, cy, m.degradedLuma);
     }
     return m;
 }
 
 void buildDetailMap(const LGCRData *d, const Plane &y, int cw, int ch,
                     double rw, double rh, AffineMaps &m,
-                    PipelineMetrics *metrics) {
+                    PipelineMetrics *metrics, FrameScratchAllocator *scratch,
+                    const SparseWorkset *workset) {
     if (!d->radial && d->outW == y.w && d->outH == y.h) {
         const auto start = std::chrono::steady_clock::now();
-        m.detail = Plane(y.w, y.h);
-        DetailRowPipeline pipeline(y, rw, rh, m.detail);
+        m.detail = scratchPlane(scratch, y.w, y.h);
+        DetailRowPipeline pipeline(y, rw, rh, m.detail, metrics != nullptr);
         LGCRData sourceD = *d;
         sourceD.outW = y.w;
         sourceD.outH = y.h;
+        // Only trim where bounded luma and unit Nyquist steps give a
+        // fixed halo for the subsequent tangent filter.
+        const bool trim = workset && !workset->outputDenseFallback() &&
+            d->viIn && d->viIn->format.sampleType == stInteger && d->stretch <= 2. &&
+            rw == 2. && rh == 2. && y.w <= (1 << 23) && y.h <= (1 << 23);
         plainPlaneRows(&sourceD, m.degradedLuma, y.w, y.h, cw, ch,
-                       DetailRowPipeline::consume, &pipeline);
+                       DetailRowPipeline::consume, &pipeline, trim ? workset : nullptr);
         m.degradedLuma.clear();
         pipeline.finish();
         if (metrics) {
@@ -1563,11 +2310,10 @@ void buildDetailMap(const LGCRData *d, const Plane &y, int cw, int ch,
         plainPlane(&sourceD, m.degradedLuma, y.w, y.h, cw, ch, sourceDetail);
         for (int py = 0; py < y.h; ++py) {
             int px = 0;
-#ifdef __AVX2__
-            for (; px + 8 <= y.w; px += 8)
-                _mm256_storeu_ps(sourceDetail.row(py) + px, _mm256_sub_ps(
-                    _mm256_loadu_ps(y.row(py) + px),
-                    _mm256_loadu_ps(sourceDetail.row(py) + px)));
+#if LGCR_SIMD
+            for (; px + kLanes <= y.w; px += kLanes)
+                hn::StoreU(hn::Sub(hn::LoadU(df, y.row(py) + px), hn::LoadU(df, sourceDetail.row(py) + px)),
+                           df, sourceDetail.row(py) + px);
 #endif
             for (; px < y.w; ++px)
                 sourceDetail.row(py)[px] = y.row(py)[px] - sourceDetail.row(py)[px];
@@ -1584,15 +2330,77 @@ void buildDetailMap(const LGCRData *d, const Plane &y, int cw, int ch,
     m.degradedLuma.clear();
 }
 
+#if LGCR_TENSOR_GATHER
+// Sample neighboring tangent endpoints with paired loads in the
+// interior and individual corner gathers for clipped footprints.
+static FloatVec tangentDetail(const GuideMaps &gm, const Plane &dl,
+                              int x, int y, float stretch, int tensorY) {
+    const auto jxx = hn::LoadU(df, gm.jxx.row(tensorY) + x);
+    const auto jxy = hn::LoadU(df, gm.jxy.row(tensorY) + x);
+    const auto jyy = hn::LoadU(df, gm.jyy.row(tensorY) + x);
+    const auto normal = tensorNormalVec(jxx, jxy, jyy);
+    const auto nx = normal.nx, ny = normal.ny;
+    const auto coherence = normal.coherence;
+    const auto one = hn::Set(df, 1.f);
+    const auto scale = hn::MulAdd(hn::Set(df, stretch), coherence, one);
+    const auto ox = hn::Iota(df, float(x)), oy = hn::Set(df, float(y));
+    auto sample = [&](FloatVec px, FloatVec py) __attribute__((always_inline)) {
+        const auto ix = hn::Floor(px), iy = hn::Floor(py);
+        const auto fx = hn::Sub(px, ix), fy = hn::Sub(py, iy);
+        auto clip = [](IndexVec i, int n) {
+            return hn::Max(hn::Zero(di), hn::Min(i, hn::Set(di, n - 1)));
+        };
+        const auto dx = hn::ConvertTo(di, ix), dy = hn::ConvertTo(di, iy);
+        const float *src = dl.row(0);
+        // Interior samples use one index vector for both rows and both
+        // columns. At clipped edges keep the individual corner indices.
+        const hn::RebindToUnsigned<decltype(di)> du;
+        const auto insideX = hn::Lt(hn::BitCast(du, dx), hn::Set(du, unsigned(dl.w - 1)));
+        const auto insideY = hn::Lt(hn::BitCast(du, dy), hn::Set(du, unsigned(dl.h - 1)));
+        if (hn::AllTrue(du, hn::And(insideX, insideY))) {
+            int32_t index[kLanes];
+            hn::StoreU(hn::Add(hn::Mul(dy, hn::Set(di, dl.stride)), dx), di, index);
+            auto line = [&](const float *base, FloatVec &left, FloatVec &right)
+                __attribute__((always_inline)) {
+                const auto lo = loadTensorPairs(df, base, index);
+                const auto hi = loadTensorPairs(df, base, index + 2);
+                left = tensorPairOrder(hn::ConcatEven(df, hi, lo));
+                right = tensorPairOrder(hn::ConcatOdd(df, hi, lo));
+            };
+            FloatVec a, b, c, d;
+            line(src, a, b);
+            line(src + dl.stride, c, d);
+            return bilinearVec(a, b, c, d, fx, fy);
+        }
+        const auto y0 = hn::Mul(clip(dy, dl.h), hn::Set(di, dl.stride));
+        const auto y1 = hn::Mul(clip(hn::Add(dy, hn::Set(di, 1)), dl.h), hn::Set(di, dl.stride));
+        const auto x0 = clip(dx, dl.w), x1 = clip(hn::Add(dx, hn::Set(di, 1)), dl.w);
+        const auto a = hn::GatherIndex(df, src, hn::Add(y0, x0));
+        const auto b = hn::GatherIndex(df, src, hn::Add(y0, x1));
+        const auto c = hn::GatherIndex(df, src, hn::Add(y1, x0));
+        const auto d = hn::GatherIndex(df, src, hn::Add(y1, x1));
+        return bilinearVec(a, b, c, d, fx, fy);
+    };
+    const auto pos = sample(hn::NegMulAdd(ny, scale, ox), hn::MulAdd(nx, scale, oy));
+    const auto neg = sample(hn::MulAdd(ny, scale, ox), hn::NegMulAdd(nx, scale, oy));
+    const auto center = hn::LoadU(df, dl.row(y) + x);
+    const auto quarter = hn::Set(df, .25f);
+    const auto partial = hn::MulAdd(pos, quarter, hn::Mul(center, hn::Set(df, .5f)));
+    const auto filtered = hn::MulAdd(neg, quarter, partial);
+    return hn::MulAdd(hn::Sub(filtered, center), coherence, center);
+}
+#endif
+
 template <class Backend>
 void detailTransferImpl(const LGCRData *d, Plane &outU, Plane &outV,
                         const AffineMaps &af, const GuideMaps &gm,
                         const ChromaAxis &ax, const ChromaAxis &ay,
                         const uint8_t *mask, int maskW, int maskH,
-                        const SparseWorkset *workset, PipelineMetrics *metrics) {
-    ScopedCpuTimer profileTimer(metrics, CpuProfileSlot::DetailTransfer);
+                        const SparseWorkset *workset, PipelineMetrics *metrics,
+                        const Plane *cb, const Plane *cr, const Plane *tensorSource) {
     [[maybe_unused]] constexpr int lanes = Backend::lanes;
     const int ow = outU.w, oh = outU.h;
+    assert(!tensorSource || (tensorSource->w == ow && tensorSource->h == oh));
     const Plane &dl = af.detail;
     const BilinAxis &bcx = ax.chromaBilin;
     const BilinAxis &bcy = ay.chromaBilin;
@@ -1615,10 +2423,31 @@ void detailTransferImpl(const LGCRData *d, Plane &outU, Plane &outV,
             maskX[ox] = std::min(maskW - 1, int(int64_t(ox) * maskW / ow));
     }
 
-    for (int oy = 0; oy < oh; ++oy) {
+#if LGCR_TENSOR_GATHER
+    // Validate the two consecutive parity streams across phase-block
+    // boundaries as well as within each block. Fractions are loaded as-is.
+    const auto &phaseX = bcx.phase2x;
+    // Use the scalar coordinate guard for extreme tangent displacements.
+    const bool gather = (tensorSource || (gm.jxx.w == ow && gm.jxx.h == oh)) &&
+                        ow <= (1 << 23) && oh <= (1 << 23) && d->stretch < (1 << 28) &&
+                        int64_t(dl.stride) * oh <= INT32_MAX;
+    bool paired = phaseX.enabled && gather;
+    for (int x = phaseX.simdBegin + 2; paired && x < phaseX.simdEnd; ++x)
+        paired = bcx.i0[x] == bcx.i0[x-2] + 1;
+#endif
+    TensorRows rows;
+    GuideMaps band;
+    const GuideMaps &tensors = tensorSource ? band : gm;
+    auto processRow = [&](int oy) {
+        if (sharedWorkset && workset->outputRowOffsets[oy] == workset->outputRowOffsets[oy + 1])
+            return;
+        // Only tensor indices are relative to the band. Tangent samples
+        // still use full-frame coordinates and can cross either band edge.
+        const int first = tensorSource
+            ? rows.prepare(*tensorSource, band, bly.i0[oy], metrics, sharedWorkset ? workset : nullptr) : 0;
         float *ru = outU.row(oy);
         float *rv = outV.row(oy);
-        const int cyi = bcy.i0[oy], lyi = bly.i0[oy];
+        const int cyi = bcy.i0[oy], lyi = bly.i0[oy] - first;
         const float cyf = bcy.f[oy], lyf = bly.f[oy];
         const uint8_t *maskRow = nullptr;
         if (mask && !sharedWorkset) {
@@ -1626,16 +2455,39 @@ void detailTransferImpl(const LGCRData *d, Plane &outU, Plane &outV,
                 : std::min(maskH - 1, int(int64_t(oy) * maskH / oh));
             maskRow = mask + size_t(my) * maskW;
         }
+        // At matching luma resolution almost every tensor sample lands
+        // on a grid point. Keep the original interpolation at the far edges
+        // (fraction 1) and when the output changes size.
+        auto detailAt = [&](int ox) {
+            const int lx = blx.i0[ox];
+            const float fx = blx.f[ox];
+            auto tensor = [&](const Plane &p) {
+                return fx == 0.f && lyf == 0.f ? p.row(lyi)[lx]
+                    : bilinearFast(p, lx, fx, lyi, lyf);
+            };
+            const float jxx = tensor(tensors.jxx), jxy = tensor(tensors.jxy), jyy = tensor(tensors.jyy);
+            const TensorDirection direction = principalTensorDirection(jxx, jxy, jyy);
+            const float coherence = direction.coherence;
+            const float tx = -direction.ny, ty = direction.nx;
+            // Reduce detail along the edge tangent before adding it to chroma.
+            const float dc = dl.row(oy)[ox];
+            const float s = 1.0f + float(d->stretch) * coherence;
+#ifdef FP_FAST_FMAF
+            // Match the fused coordinates in tangentDetail. Otherwise a change
+            // to the bounds check in bilinear can change compiler contraction.
+            const float dtp = bilinear(dl, std::fma(tx, s, float(ox)), std::fma(ty, s, float(oy)));
+            const float dtm = bilinear(dl, std::fma(-tx, s, float(ox)), std::fma(-ty, s, float(oy)));
+#else
+            const float dtp = bilinear(dl, ox + tx * s, oy + ty * s);
+            const float dtm = bilinear(dl, ox - tx * s, oy - ty * s);
+#endif
+            const float dt = 0.25f * dtp + 0.5f * dc + 0.25f * dtm;
+            return dc + (dt - dc) * coherence;
+        };
         auto processPixel = [&](int ox) {
             if (maskRow && maskRow[directMask ? ox : maskX[ox]] == 0)
                 return;
-            const float jxx = bilinearFast(
-                gm.jxx, blx.i0[ox], blx.f[ox], lyi, lyf);
-            const float jxy = bilinearFast(
-                gm.jxy, blx.i0[ox], blx.f[ox], lyi, lyf);
-            const float jyy = bilinearFast(
-                gm.jyy, blx.i0[ox], blx.f[ox], lyi, lyf);
-            const TensorDirection direction = principalTensorDirection(jxx, jxy, jyy);
+            const float det = detailAt(ox);
             const int cxi = bcx.i0[ox];
             const float cxf = bcx.f[ox];
             const float q = bilinearFast(af.g, cxi, cxf, cyi, cyf);
@@ -1646,16 +2498,6 @@ void detailTransferImpl(const LGCRData *d, Plane &outU, Plane &outV,
             }
             const float au = bilinearFast(af.aU, cxi, cxf, cyi, cyf);
             const float av = bilinearFast(af.aV, cxi, cxf, cyi, cyf);
-            const float coherence = direction.coherence;
-            const float tx = -direction.ny, ty = direction.nx;
-            // 1D restriction: attenuate detail along the edge tangent before
-            // it can be injected into chroma.
-            const float dc = dl.row(oy)[ox];
-            const float s = 1.0f + float(d->stretch) * coherence;
-            const float dtp = bilinear(dl, ox + tx * s, oy + ty * s);
-            const float dtm = bilinear(dl, ox - tx * s, oy - ty * s);
-            const float dt = 0.25f * dtp + 0.5f * dc + 0.25f * dtm;
-            const float det = dc + (dt - dc) * coherence;
             // magnitude cap: correction may not exceed half the local chroma range
             const float cap = 0.5f * bilinearFast(af.rng, cxi, cxf, cyi, cyf);
             float cu = std::clamp(g * au * det, -cap, cap);
@@ -1674,17 +2516,159 @@ void detailTransferImpl(const LGCRData *d, Plane &outU, Plane &outV,
             ru[ox] = ou;
             rv[ox] = ov;
         };
+        auto processSpan = [&](int ox, int end) {
+#if LGCR_SIMD
+            // The same two source rows and lane indices serve all nine
+            // chroma maps. Only the tangent samples need arbitrary offsets.
+            const auto &phase = bcx.phase2x;
+            if (!maskRow && phase.enabled && af.g.h > 1) {
+                for (; ox < std::min(end, phase.simdBegin); ++ox) processPixel(ox);
+                const auto one = hn::Set(df, 1.f);
+                const auto fy = hn::Set(df, cyf);
+                const auto margin = hn::Set(df, ar);
+#if LGCR_TENSOR_GATHER
+                // Two contiguous output vectors correspond to one
+                // vector of even and one of odd chroma samples. Interleave
+                // only the final UV writes instead of shuffling nine maps.
+                if (paired && oy + 1 < oh) {
+                    const int stop = std::min({end, phase.simdEnd, ow-1});
+                    for (; ox + 2*lanes <= stop; ox += 2*lanes) {
+                        if (bcx.i0[ox+lanes] + lanes > af.g.w) break;
+                        const auto a = tangentDetail(tensors, dl, ox, oy, float(d->stretch), oy - first);
+                        const auto b = tangentDetail(tensors, dl, ox+lanes, oy, float(d->stretch), oy - first);
+                        const auto even = hn::ConcatEven(df, b, a);
+                        const auto odd = hn::ConcatOdd(df, b, a);
+                        FloatVec fx0, fx1;
+                        hn::LoadInterleaved2(df, bcx.f.data() + ox, fx0, fx1);
+                        auto sample = [&](const Plane &p, int parity) __attribute__((always_inline)) {
+                            const int base = bcx.i0[ox + parity];
+                            const float *t = p.row(cyi) + base, *u = p.row(cyi+1) + base;
+                            return bilinearVec(hn::LoadU(df,t), hn::LoadU(df,t+1),
+                                               hn::LoadU(df,u), hn::LoadU(df,u+1),
+                                               parity ? fx1 : fx0, fy);
+                        };
+                        auto gain = [&](int parity) __attribute__((always_inline)) {
+                            const auto q = hn::NegMulAdd(hn::Set(df, qStrength),
+                                                         hn::Sub(one, sample(af.g, parity)), one);
+                            auto g = hn::Mul(q, hn::Set(df, strength));
+                            if (useMs) g = hn::Mul(g, hn::NegMulAdd(hn::Set(df, msStrength),
+                                                      hn::Sub(one, sample(gm.ms, parity)), one));
+                            return g;
+                        };
+                        const auto g0 = gain(0), g1 = gain(1);
+                        const auto c0 = hn::Mul(hn::Set(df,.5f), sample(af.rng,0));
+                        const auto c1 = hn::Mul(hn::Set(df,.5f), sample(af.rng,1));
+                        auto write = [&](float *out, const Plane &slope, const Plane &lo, const Plane &hi)
+                            __attribute__((always_inline)) {
+                            FloatVec u, v;
+                            hn::LoadInterleaved2(df, out + ox, u, v);
+                            auto channel = [&](int parity, FloatVec original, FloatVec g, FloatVec det,
+                                               FloatVec cap) __attribute__((always_inline)) {
+                                const auto delta = hn::Mul(hn::Mul(g, sample(slope, parity)), det);
+                                auto z = hn::Add(original, hn::Min(cap, hn::Max(hn::Neg(cap), delta)));
+                                if (clampHull) {
+                                    const auto lower = hn::Min(hn::Sub(sample(lo, parity), margin), original);
+                                    const auto upper = hn::Max(hn::Add(sample(hi, parity), margin), original);
+                                    z = hn::Min(upper, hn::Max(lower, z));
+                                }
+                                return z;
+                            };
+                            hn::StoreInterleaved2(channel(0,u,g0,even,c0), channel(1,v,g1,odd,c1), df, out+ox);
+                        };
+                        write(ru, af.aU, af.mnU, af.mxU);
+                        write(rv, af.aV, af.mnV, af.mxV);
+                    }
+                }
+#endif
+                // A short span can use a complete source vector too. Mask
+                // only its final stores, leaving neighboring output untouched.
+                for (; ox < end && ox + lanes <= phase.simdEnd; ox += lanes) {
+#if !LGCR_TENSOR_GATHER
+                    if (ox + lanes > end) break;
+#endif
+                    const int base = bcx.i0[ox];
+                    // Sparse spans may start partway through a phase block.
+                    if (base + lanes > af.g.w || bcx.i0[ox + lanes - 1] + 1 >= base + lanes)
+                        break;
+                    const auto left = hn::Sub(hn::LoadU(di, bcx.i0.data() + ox), hn::Set(di, base));
+                    const auto right = hn::Add(left, hn::Set(di, 1));
+                    const auto fx = hn::LoadU(df, bcx.f.data() + ox);
+                    auto sample = [&](const Plane &p)
+#if LGCR_TENSOR_GATHER
+                        __attribute__((always_inline))
+#endif
+                    {
+                        const auto top = hn::LoadU(df, p.row(cyi) + base);
+                        const auto bottom = hn::LoadU(df, p.row(cyi + 1) + base);
+                        const auto a = permute(top, left), b = permute(top, right);
+                        const auto c = permute(bottom, left), e = permute(bottom, right);
+                        // Use the same polynomial and rounding as bilinearFast.
+                        const auto x = hn::MulAdd(hn::Sub(b, a), fx, a);
+                        const auto xy = hn::MulAdd(hn::Sub(c, a), fy, x);
+                        const auto cross = hn::Add(hn::Sub(hn::Sub(a, b), c), e);
+                        return hn::MulAdd(hn::Mul(cross, fx), fy, xy);
+                    };
+                    auto detailBlock = [&]() {
+#if LGCR_TENSOR_GATHER
+                        // Far edges have fraction one, so keep their original interpolation.
+                        if (gather && ox + lanes < ow && oy + 1 < oh)
+                            return tangentDetail(tensors, dl, ox, oy, float(d->stretch), oy - first);
+#endif
+                        float detail[lanes];
+                        for (int i = 0; i < lanes; ++i) detail[i] = detailAt(ox + i);
+                        return hn::LoadU(df, detail);
+                    };
+                    const auto det = detailBlock();
+                    auto gate = [&](const Plane &p, float amount) {
+                        return hn::NegMulAdd(hn::Set(df, amount), hn::Sub(one, sample(p)), one);
+                    };
+                    auto gain = hn::Mul(gate(af.g, qStrength), hn::Set(df, strength));
+                    if (useMs) gain = hn::Mul(gain, gate(gm.ms, msStrength));
+                    const auto cap = hn::Mul(hn::Set(df, .5f), sample(af.rng));
+                    auto update = [&](float *out, const Plane &slope, const Plane &lo, const Plane &hi) {
+                        const auto delta = hn::Mul(hn::Mul(gain, sample(slope)), det);
+                        const auto correction = hn::Min(cap, hn::Max(hn::Neg(cap), delta));
+                        const auto original = hn::LoadU(df, out + ox);
+                        auto value = hn::Add(original, correction);
+                        if (clampHull) {
+                            const auto lower = hn::Min(hn::Sub(sample(lo), margin), original);
+                            const auto upper = hn::Max(hn::Add(sample(hi), margin), original);
+                            value = hn::Min(upper, hn::Max(lower, value));
+                        }
+#if LGCR_TENSOR_GATHER
+                        if (ox + lanes > end) {
+                            hn::BlendedStore(value, hn::FirstN(df, size_t(end - ox)), df, out + ox);
+                            return;
+                        }
+#endif
+                        hn::StoreU(value, df, out + ox);
+                    };
+                    update(ru, af.aU, af.mnU, af.mxU);
+                    update(rv, af.aV, af.mnV, af.mxV);
+                }
+            }
+#endif
+            for (; ox < end; ++ox) processPixel(ox);
+        };
         if (sharedWorkset) {
             for (size_t spanIndex = workset->outputRowOffsets[oy];
                  spanIndex < workset->outputRowOffsets[oy + 1]; ++spanIndex) {
                 const SparseSpan span = workset->outputSpans[spanIndex];
-                for (int ox = span.begin; ox < span.end; ++ox)
-                    processPixel(ox);
+                processSpan(span.begin, span.end);
             }
         } else {
-            for (int ox = 0; ox < ow; ++ox)
-                processPixel(ox);
+            processSpan(0, ow);
         }
+    };
+    if (cb && cr) {
+        auto consume = [](void *context, int y) {
+            (*static_cast<decltype(processRow) *>(context))(y);
+        };
+        plainChromaRows(*d, *cb, *cr, outU, outV, ax, ay, consume, &processRow, metrics);
+    } else {
+        ScopedStageTimer timer(metrics, Stage::ApplyDetailTransfer);
+        ScopedCpuTimer profileTimer(metrics, CpuProfileSlot::DetailTransfer);
+        for (int oy = 0; oy < oh; ++oy) processRow(oy);
     }
 }
 
@@ -1692,9 +2676,10 @@ void detailTransfer(const LGCRData *d, Plane &outU, Plane &outV,
                     const AffineMaps &af, const GuideMaps &gm,
                     const ChromaAxis &ax, const ChromaAxis &ay,
                     const uint8_t *mask, int maskW, int maskH,
-                    const SparseWorkset *workset, PipelineMetrics *metrics) {
+                    const SparseWorkset *workset, PipelineMetrics *metrics,
+                    const Plane *cb, const Plane *cr, const Plane *tensorSource) {
     detailTransferImpl<NativeBackend>(d, outU, outV, af, gm, ax, ay,
-                                      mask, maskW, maskH, workset, metrics);
+                                      mask, maskW, maskH, workset, metrics, cb, cr, tensorSource);
 }
 
 } // namespace lgcr

@@ -55,7 +55,7 @@ def test_retired_algorithms():
         try:
             core.lgcr.Recon(clip, algo=algo).get_frame(0)
         except vs.Error as exc:
-            assert "2 (guided), 4 (selector) or 6" in str(exc), str(exc)
+            assert "2 (guided), 4 (selector), 6 (detail transfer), 7 (competing models) or 8" in str(exc), str(exc)
         else:
             raise AssertionError(f"retired algo={algo} was accepted")
     assert_finite(core.lgcr.Recon(clip, algo=2).get_frame(0),
@@ -72,6 +72,37 @@ def make_420(width, height, length, fill):
         return f
 
     return blank.std.ModifyFrame(blank, modify)
+
+
+def test_invalid_floats():
+    clip = core.std.BlankClip(width=32, height=32, format=F420, length=1)
+    for name in ("reg", "sigma", "rescue", "qgate", "strength", "sdb", "ar", "b", "c", "bp"):
+        for invalid in (float("inf"), float("nan")):
+            try:
+                core.lgcr.Recon(clip, kernel="bicubic", **{name: invalid})
+            except vs.Error:
+                continue
+            raise AssertionError(f"unexpectedly accepted {name}={invalid}")
+
+
+def test_large_float_tensor():
+    # Finite gradients can produce a tensor whose squared terms overflow.
+    # Exercise a non-vector-width tail and mixed ordinary / very large lanes.
+    width, height = 54, 70
+    y, x = np.mgrid[:height//2, :width//2]
+    a = np.sin(2 * np.pi * x / 5) * np.sqrt(2)
+    signal = np.where(x < 18, 1e14, .1) * a
+
+    def fill(n, frame):
+        np.asarray(frame[0])[:] = np.repeat(np.repeat(signal, 2, 0), 2, 1)
+        np.asarray(frame[1])[:] = .2 * a
+        np.asarray(frame[2])[:] = .025 * np.cos(2 * np.pi * y / 5)
+
+    clip = make_420(width, height, 1, fill)
+    for algo in (6, 7, 8):
+        for sparse in (0, 1):
+            out = core.lgcr.Recon(clip, algo=algo, bp=0, sparse=sparse)
+            assert_finite(out.get_frame(0), f"large tensor algo={algo} sparse={sparse}")
 
 
 def test_temporal_chroma_gate():
@@ -139,6 +170,8 @@ def test_444_identity():
 test_degenerate_axes()
 test_invalid_taps()
 test_retired_algorithms()
+test_invalid_floats()
+test_large_float_tensor()
 if "--asan" not in sys.argv:
     test_temporal_chroma_gate()
     test_boundary_deduplication()

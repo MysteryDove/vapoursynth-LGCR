@@ -1,6 +1,14 @@
 #include "lgcr.h"
+#include "fringe.h"
+#include "temporal.h"
 
+#include <atomic>
+#include <cassert>
 #include <cstdlib>
+#include <limits>
+#ifdef LGCR_GPU_IO
+#include <VSVulkan4.h>
+#endif
 
 #ifndef LGCR_VERSION_MAJOR
 #define LGCR_VERSION_MAJOR 2
@@ -11,10 +19,53 @@
 
 using namespace lgcr;
 
+static bool profilingEnabled();
+static void writeProfile(VSFrame *frame, const PipelineMetrics &metrics,
+                         uint64_t totalNs, const VSAPI *vsapi);
+
+// Keep the existing FP32 parameter rounding, but reject non-finite input
+// before saturation could turn infinity into a very large finite setting.
+struct FloatOptions {
+    const VSMap *in;
+    const VSAPI *api;
+    bool valid = true;
+
+    double operator()(const char *name, double fallback) {
+        int err;
+        const double value = api->mapGetFloat(in, name, 0, &err);
+        if (err) return fallback;
+        if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max()) {
+            valid = false;
+            return fallback;
+        }
+        return float(value);
+    }
+};
+
+static void chromaSiting(double &shiftX, double &shiftY, bool locSet,
+                         const VSVideoFormat *fmt, const VSFrame *frame, const VSAPI *vsapi) {
+    if (fmt->subSamplingW == 0)
+        shiftX = 0.0;
+    if (fmt->subSamplingH == 0)
+        shiftY = 0.0;
+    if (locSet)
+        return;
+
+    int err = 0;
+    const int64_t cl = vsapi->mapGetInt(vsapi->getFramePropertiesRO(frame),
+                                        "_ChromaLocation", 0, &err);
+    if (err)
+        return;
+    if (fmt->subSamplingW > 0)
+        shiftX = (cl == 0 || cl == 2 || cl == 4) ? -0.5 : 0.0;
+    if (fmt->subSamplingH > 0)
+        shiftY = (cl == 2 || cl == 3) ? -0.5 : (cl == 4 || cl == 5) ? 0.5 : 0.0;
+}
+
 static const VSFrame *VS_CC sharpenGetFrame(int n, int activationReason, void *instanceData,
                                             void **, VSFrameContext *frameCtx, VSCore *core,
                                             const VSAPI *vsapi) {
-    SharpenData *d = static_cast<SharpenData *>(instanceData);
+    const auto *d = static_cast<const SharpenData *>(instanceData);
     if (activationReason == arInitial) {
         vsapi->requestFrameFilter(n, d->node, frameCtx);
         return nullptr;
@@ -23,53 +74,78 @@ static const VSFrame *VS_CC sharpenGetFrame(int n, int activationReason, void *i
         return nullptr;
 
     const VSFrame *src = vsapi->getFrameFilter(n, d->node, frameCtx);
+    if (d->alpha == 0.0)
+        return src;
+
+    PipelineMetrics frameMetrics;
+    PipelineMetrics *metrics = profilingEnabled() ? &frameMetrics : nullptr;
+    const auto start = std::chrono::steady_clock::now();
     const VSVideoFormat *fmt = vsapi->getVideoFrameFormat(src);
-    const int sw = vsapi->getFrameWidth(src, 0);
-    const int sh = vsapi->getFrameHeight(src, 0);
-    const int cw = vsapi->getFrameWidth(src, 1);
-    const int ch = vsapi->getFrameHeight(src, 1);
+    const int sw = vsapi->getFrameWidth(src, 0), sh = vsapi->getFrameHeight(src, 0);
+    const int cw = vsapi->getFrameWidth(src, 1), ch = vsapi->getFrameHeight(src, 1);
     const bool isFloat = fmt->sampleType == stFloat;
-    const double yScale = isFloat ? 1.0 : 1.0 / double((1 << fmt->bitsPerSample) - 1);
+    const bool guided = cw != sw || ch != sh;
+    const int peak = isFloat ? 1 : (1 << fmt->bitsPerSample) - 1;
+    const double rw = double(sw) / cw, rh = double(sh) / ch;
+    double sx = -0.5, sy = 0.0;
+    if (guided)
+        chromaSiting(sx, sy, false, fmt, src, vsapi);
 
-    Plane y(sw, sh), cb(cw, ch), cr(cw, ch);
+    // Keep the sharpened, unquantized Y for subsampled chroma. Other
+    // integer planes reuse one buffer. Float frames use the output directly.
+    VSFrame *dst = vsapi->newVideoFrame(fmt, sw, sh, src, core);
+    Plane y, chroma, lc;
     for (int p = 0; p < 3; ++p) {
-        Plane &dst = (p == 0) ? y : (p == 1) ? cb : cr;
-        const double off = (p == 0 || isFloat) ? 0.0 : -0.5;
-        if (isFloat)
-            planeToFloat<float>(vsapi->getReadPtr(src, p), vsapi->getStride(src, p), dst, dst.w, dst.h, 1.0, 0.0);
-        else if (fmt->bytesPerSample == 1)
-            planeToFloat<uint8_t>(vsapi->getReadPtr(src, p), vsapi->getStride(src, p), dst, dst.w, dst.h, yScale, off);
-        else
-            planeToFloat<uint16_t>(vsapi->getReadPtr(src, p), vsapi->getStride(src, p), dst, dst.w, dst.h, yScale, off);
+        const bool useLuma = p != 0 && guided;
+        Plane &plane = useLuma ? chroma : y;
+        const int w = p ? cw : sw, h = p ? ch : sh;
+        const auto *in = vsapi->getReadPtr(src, p);
+        const auto inStride = vsapi->getStride(src, p);
+        auto *out = vsapi->getWritePtr(dst, p);
+        const auto outStride = vsapi->getStride(dst, p);
+        {
+            ScopedStageTimer timer(metrics, Stage::ConvertInput);
+            if (isFloat) {
+                plane = Plane::writableView(reinterpret_cast<float *>(out), w, h,
+                                            int(outStride / sizeof(float)));
+                planeToFloat<float>(in, inStride, plane, w, h, 1.0, 0.0);
+            } else {
+                plane.resizeDiscard(w, h);
+                if (fmt->bytesPerSample == 1)
+                    planeToFloat<uint8_t>(in, inStride, plane, w, h, 1.0 / peak, p ? -0.5 : 0.0);
+                else
+                    planeToFloat<uint16_t>(in, inStride, plane, w, h, 1.0 / peak, p ? -0.5 : 0.0);
+            }
+        }
+        {
+            ScopedCpuTimer timer(metrics, p ? CpuProfileSlot::SharpenUV : CpuProfileSlot::SharpenY);
+            sharpenPlane(plane, useLuma ? &lc : nullptr, y, rw, rh, sx, sy, *d);
+        }
+        if (p == 0 && guided) {
+            ScopedStageTimer timer(metrics, Stage::BuildGuideMaps);
+            lc = buildLcMap(y, cw, ch, rw, rh, sx, sy);
+        }
+        if (!isFloat) {
+            ScopedStageTimer timer(metrics, Stage::ConvertOutput);
+            const double offset = p ? 0.5 * peak : 0.0;
+            if (fmt->bytesPerSample == 1)
+                floatToPlane<uint8_t>(plane, out, outStride, w, h, peak, offset, 0, 255);
+            else
+                floatToPlane<uint16_t>(plane, out, outStride, w, h, peak, offset, 0, uint16_t(peak));
+        }
     }
-
-    // luma self-guide
-    sharpenPlane(y, nullptr, y, 1.0, 1.0, 0.0, 0.0, *d);
-    // chroma, luma-guided (footprint luma map at chroma res)
-    if (cw != sw || ch != sh) {
-        const double rw = double(sw) / cw, rh = double(sh) / ch;
-        // shiftX=-0.5: MPEG-2 left siting when subsampled
-        GuideMaps gm = buildGuideMaps(y, y, cw, ch, rw, rh, -0.5, 0.0);
-        sharpenPlane(cb, &gm.lc, y, rw, rh, -0.5, 0.0, *d);
-        sharpenPlane(cr, &gm.lc, y, rw, rh, -0.5, 0.0, *d);
-    } else {
-        sharpenPlane(cb, nullptr, cb, 1.0, 1.0, 0.0, 0.0, *d);
-        sharpenPlane(cr, nullptr, cr, 1.0, 1.0, 0.0, 0.0, *d);
-    }
-
-    VSFrame *dst = vsapi->newVideoFrame(&d->vi->format, sw, sh, src, core);
-    for (int p = 0; p < 3; ++p) {
-        Plane &s = (p == 0) ? y : (p == 1) ? cb : cr;
-        const int pw = vsapi->getFrameWidth(dst, p), ph = vsapi->getFrameHeight(dst, p);
-        const double outScale = isFloat ? 1.0 : double((1 << fmt->bitsPerSample) - 1);
-        const double outOff = (p == 0 || isFloat) ? 0.0 : 0.5 * outScale;
-        if (isFloat)
-            floatToPlane<float>(s, vsapi->getWritePtr(dst, p), vsapi->getStride(dst, p), pw, ph, 1.0, 0.0, -1e30f, 1e30f);
-        else if (fmt->bytesPerSample == 1)
-            floatToPlane<uint8_t>(s, vsapi->getWritePtr(dst, p), vsapi->getStride(dst, p), pw, ph, outScale, outOff, 0, 255);
-        else
-            floatToPlane<uint16_t>(s, vsapi->getWritePtr(dst, p), vsapi->getStride(dst, p), pw, ph, outScale, outOff,
-                                   0, uint16_t((1 << fmt->bitsPerSample) - 1));
+    if (metrics) {
+        const uint64_t samples = uint64_t(sw) * sh + 2 * uint64_t(cw) * ch;
+        metrics->outputPixels = uint64_t(sw) * sh;
+        metrics->tapsVisited = 24 * samples;
+        metrics->addWork(Stage::ConvertInput, samples);
+        if (!isFloat)
+            metrics->addWork(Stage::ConvertOutput, samples);
+        if (guided)
+            metrics->addWork(Stage::BuildGuideMaps, uint64_t(cw) * ch);
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        writeProfile(dst, *metrics, uint64_t(ns), vsapi);
     }
     vsapi->freeFrame(src);
     return dst;
@@ -84,30 +160,33 @@ static void VS_CC sharpenFree(void *instanceData, VSCore *, const VSAPI *vsapi) 
 static void VS_CC sharpenCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
                                 const VSAPI *vsapi) {
     auto d = std::make_unique<SharpenData>();
-    int err = 0;
     d->node = vsapi->mapGetNode(in, "clip", 0, nullptr);
     d->vi = vsapi->getVideoInfo(d->node);
     const VSVideoFormat *fmt = &d->vi->format;
-    if (fmt->colorFamily != cfYUV || (fmt->sampleType == stFloat && fmt->bitsPerSample != 32)) {
-        vsapi->mapSetError(out, "LGCR Sharpen: planar YUV only");
+    if (fmt->colorFamily != cfYUV ||
+        (fmt->sampleType == stFloat ? fmt->bitsPerSample != 32
+                                    : fmt->bitsPerSample < 8 || fmt->bitsPerSample > 16)) {
+        vsapi->mapSetError(out, "LGCR Sharpen: input must be planar YUV (8-16 bit int or 32 bit float)");
         vsapi->freeNode(d->node);
         return;
     }
-    d->alpha = vsapi->mapGetFloatSaturated(in, "alpha", 0, &err); if (err) d->alpha = 0.3;
-    d->sigma = vsapi->mapGetFloatSaturated(in, "sigma", 0, &err); if (err) d->sigma = 0.01;
-    d->sratio = vsapi->mapGetFloatSaturated(in, "sratio", 0, &err); if (err) d->sratio = 0.15;
-    d->gspatial = vsapi->mapGetFloatSaturated(in, "gspatial", 0, &err); if (err) d->gspatial = 1.2;
-    d->arMargin = vsapi->mapGetFloatSaturated(in, "ar", 0, &err); if (err) d->arMargin = 0.0;
-    if (d->sigma <= 0.0 || d->sratio <= 0.0 || d->gspatial <= 0.0) {
-        vsapi->mapSetError(out, "LGCR Sharpen: sigma/sratio/gspatial must be > 0");
+    FloatOptions read{in, vsapi};
+    d->alpha = read("alpha", d->alpha);
+    d->sigma = read("sigma", d->sigma);
+    d->sratio = read("sratio", d->sratio);
+    d->gspatial = read("gspatial", d->gspatial);
+    d->arMargin = read("ar", d->arMargin);
+    if (!read.valid ||
+        d->sigma <= 0.0 || d->sratio <= 0.0 || d->gspatial <= 0.0) {
+        vsapi->mapSetError(out, "LGCR Sharpen: parameters must be finite and sigma/sratio/gspatial must be > 0");
         vsapi->freeNode(d->node);
         return;
     }
 
     SharpenData *data = d.release();
-    VSFilterDependency deps[] = { { data->node, rpGeneral } };
+    VSFilterDependency deps[] = { { data->node, rpStrictSpatial } };
     vsapi->createVideoFilter(out, "Sharpen", data->vi, sharpenGetFrame, sharpenFree,
-                             fmParallelRequests, deps, 1, data, core);
+                             fmParallel, deps, 1, data, core);
 }
 
 
@@ -154,32 +233,47 @@ static void writeProfile(VSFrame *frame, const PipelineMetrics &metrics,
     vsapi->mapSetFloat(props, "_LGCR_sparse_active_ratio", active, maReplace);
 }
 
-static void applyFrameChromaSiting(LGCRData &d, const VSVideoFormat *fmt,
-                                   const VSFrame *frame, const VSAPI *vsapi) {
-    if (fmt->subSamplingW == 0)
-        d.shiftX = 0.0;
-    if (fmt->subSamplingH == 0)
-        d.shiftY = 0.0;
-    if (d.locSet)
-        return;
-
-    int err = 0;
-    const int64_t cl = vsapi->mapGetInt(vsapi->getFramePropertiesRO(frame),
-                                        "_ChromaLocation", 0, &err);
-    if (err)
-        return;
-    if (fmt->subSamplingW > 0)
-        d.shiftX = (cl == 0 || cl == 2 || cl == 4) ? -0.5 : 0.0;
-    if (fmt->subSamplingH > 0)
-        d.shiftY = (cl == 2 || cl == 3) ? -0.5 : (cl == 4 || cl == 5) ? 0.5 : 0.0;
+void lgcr::applyFrameChromaSiting(LGCRData &d, const VSVideoFormat *fmt,
+                                  const VSFrame *frame, const VSAPI *vsapi) {
+    chromaSiting(d.shiftX, d.shiftY, d.locSet, fmt, frame, vsapi);
 }
+
+// A 4:2:0 source can carry properties from an earlier reconstruction.
+// An isolated cut or trad=0 returns this spatial frame without a fusion pass.
+static VSMap *spatialProps(VSFrame *dst, const VSAPI *api) {
+    auto *props = api->getFramePropertiesRW(dst);
+    for (const char *key : {"_ChromaLocation", "_LGCR_temporal_cuda", "_LGCR_temporal_refs",
+                            "_LGCR_spatial_misses", "_LGCR_bp_lanczos", "_LGCR_bp_triangle",
+                            "_LGCR_bp_confidence"})
+        api->mapDeleteKey(props, key);
+    return props;
+}
+
+#if LGCR_ENABLE_CUDA
+void lgcr::writeCudaProps(VSFrame *result, const LGCRData &d, const BPEstimate &model,
+                          bool async, const VSAPI *vsapi) {
+    auto *props = spatialProps(result, vsapi);
+    vsapi->mapSetInt(props, "_LGCR_cuda_pipeline", 1, maReplace);
+    vsapi->mapSetInt(props, "_LGCR_gpu_io", d.resident, maReplace);
+    vsapi->mapSetInt(props, "_LGCR_gpu_async", async, maReplace);
+    vsapi->mapSetInt(props, "_LGCR_bp_cuda", d.bp > 0 && model.gain > 0, maReplace);
+    if (d.bp > 0 && d.bpKernel != BPKernel::Area) {
+        vsapi->mapSetFloat(props, "_LGCR_bp_lanczos", model.lanczos, maReplace);
+        vsapi->mapSetFloat(props, "_LGCR_bp_triangle", model.triangle, maReplace);
+        vsapi->mapSetFloat(props, "_LGCR_bp_confidence", model.gain, maReplace);
+    }
+}
+#endif
 
 static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *instanceData,
                                          void **, VSFrameContext *frameCtx, VSCore *core,
                                          const VSAPI *vsapi) {
     LGCRData *d = static_cast<LGCRData *>(instanceData);
+    const int radius = d->temporalGuided && d->strength > 0. ? d->trad : 0;
     if (activationReason == arInitial) {
         vsapi->requestFrameFilter(n, d->node, frameCtx);
+        if (radius)
+            TemporalWindow::request(d->node, n, d->viIn->numFrames, radius, frameCtx, vsapi);
         return nullptr;
     }
     if (activationReason != arAllFramesReady)
@@ -190,7 +284,18 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
     PipelineMetrics *metrics = profile ? &frameMetrics : nullptr;
     const auto frameStart = std::chrono::steady_clock::now();
 
-    const VSFrame *src = vsapi->getFrameFilter(n, d->node, frameCtx);
+    const VSFrame *src = nullptr;
+#ifdef LGCR_GPU_IO
+    if (d->resident) {
+        char message[512] = {};
+        src = vsapi->getVulkanAPI()->getExportableFrameFilter(n, d->node, frameCtx, message, sizeof(message));
+        if (!src) {
+            vsapi->setFilterError(message[0] ? message : "LGCR: GPU frame handoff failed", frameCtx);
+            return nullptr;
+        }
+    } else
+#endif
+        src = vsapi->getFrameFilter(n, d->node, frameCtx);
     const VSVideoFormat *fmt = vsapi->getVideoFrameFormat(src);
 
     // H.273 chroma siting from frame props, unless loc= was given explicitly.
@@ -209,54 +314,78 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
 
     // Extract planes to normalized float (chroma zero-centered)
     const bool isFloat = fmt->sampleType == stFloat;
-    const double yScale = isFloat ? 1.0 : 1.0 / double((1 << fmt->bitsPerSample) - 1);
-    const double cOffset = isFloat ? 0.0 : -0.5; // int chroma: 0.5 neutral -> 0
+
+#if LGCR_ENABLE_CUDA
+    // Host frames share the source Y plane. Resident frames need a separate
+    // Y plane because CUDA writes it during unpack. Only auto, fit and hard
+    // require the CPU estimator below when back-projection is enabled.
+    auto gpuFrame = [&](BPEstimate model) -> VSFrame * {
+        VSFrame *result = nullptr;
+#ifdef LGCR_GPU_IO
+        if (d->resident)
+            result = vsapi->getVulkanAPI()->newGPUVideoFrame(&d->viOut.format, sw, sh, src, core);
+        else
+#endif
+        {
+            const VSFrame *planes[] = {src, nullptr, nullptr};
+            const int ids[3] = {};
+            result = vsapi->newVideoFrame2(&d->viOut.format, sw, sh, planes, ids, src, core);
+        }
+        bool async = false;
+        if (!result || !reconstructCuda(*d, src, result, vsapi, core, model, async)) {
+            if (result) vsapi->freeFrame(result);
+            return nullptr;
+        }
+        writeCudaProps(result, *d, model, async, vsapi);
+        if (metrics) {
+            auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - frameStart).count();
+            writeProfile(result, *metrics, uint64_t(ns), vsapi);
+        }
+        vsapi->freeFrame(src);
+        return result;
+    };
+    const bool hostEstimate = d->needsHostEstimate();
+    if (d->cudaV4 && !hostEstimate) {
+        BPEstimate model;
+        if (d->bp > 0 && d->bpKernel != BPKernel::Adaptive)
+            model = estimateDegradation(*d, {}, {}, {});
+        if (auto *f = gpuFrame(model)) return f;
+        if (d->resident) {
+            vsapi->freeFrame(src);
+            vsapi->setFilterError("LGCR: GPU interop failed, check CUDA and Vulkan device UUIDs", frameCtx);
+            return nullptr;
+        }
+    }
+#endif
 
     VSCoreInfo coreInfo{};
     vsapi->getCoreInfo(core, &coreInfo);
     FrameWorkspaceLease workspaceLease = d->workspacePool->acquire(coreInfo.numThreads);
     FrameWorkspace &workspace = workspaceLease.get();
-    Plane sourceYView, sourceUView, sourceVView;
-    Plane *sourceY = &workspace.sourceY;
-    Plane *sourceU = &workspace.sourceU;
-    Plane *sourceV = &workspace.sourceV;
+    Plane yView, uView, vView;
+    Plane &y = isFloat ? yView : workspace.sourceY;
+    Plane &cb = isFloat ? uView : workspace.sourceU;
+    Plane &cr = isFloat ? vView : workspace.sourceV;
     {
         ScopedStageTimer timer(metrics, Stage::ConvertInput);
-        if (isFloat) {
-            sourceYView = Plane::readOnlyView(
-                reinterpret_cast<const float *>(vsapi->getReadPtr(src, 0)),
-                sw, sh, int(vsapi->getStride(src, 0) / sizeof(float)));
-            sourceUView = Plane::readOnlyView(
-                reinterpret_cast<const float *>(vsapi->getReadPtr(src, 1)),
-                cw, ch, int(vsapi->getStride(src, 1) / sizeof(float)));
-            sourceVView = Plane::readOnlyView(
-                reinterpret_cast<const float *>(vsapi->getReadPtr(src, 2)),
-                cw, ch, int(vsapi->getStride(src, 2) / sizeof(float)));
-            sourceY = &sourceYView;
-            sourceU = &sourceUView;
-            sourceV = &sourceVView;
-        } else if (fmt->bytesPerSample == 1) {
-            workspace.sourceY.resizeDiscard(sw, sh);
-            workspace.sourceU.resizeDiscard(cw, ch);
-            workspace.sourceV.resizeDiscard(cw, ch);
-            planeToFloat<uint8_t>(vsapi->getReadPtr(src, 0), vsapi->getStride(src, 0), *sourceY, sw, sh, yScale, 0.0);
-            planeToFloat<uint8_t>(vsapi->getReadPtr(src, 1), vsapi->getStride(src, 1), *sourceU, cw, ch, yScale, cOffset);
-            planeToFloat<uint8_t>(vsapi->getReadPtr(src, 2), vsapi->getStride(src, 2), *sourceV, cw, ch, yScale, cOffset);
-        } else {
-            workspace.sourceY.resizeDiscard(sw, sh);
-            workspace.sourceU.resizeDiscard(cw, ch);
-            workspace.sourceV.resizeDiscard(cw, ch);
-            planeToFloat<uint16_t>(vsapi->getReadPtr(src, 0), vsapi->getStride(src, 0), *sourceY, sw, sh, yScale, 0.0);
-            planeToFloat<uint16_t>(vsapi->getReadPtr(src, 1), vsapi->getStride(src, 1), *sourceU, cw, ch, yScale, cOffset);
-            planeToFloat<uint16_t>(vsapi->getReadPtr(src, 2), vsapi->getStride(src, 2), *sourceV, cw, ch, yScale, cOffset);
-        }
+        readInputPlane(y, src, 0, sw, sh, fmt, vsapi);
+        readInputPlane(cb, src, 1, cw, ch, fmt, vsapi);
+        readInputPlane(cr, src, 2, cw, ch, fmt, vsapi);
     }
     if (metrics && !isFloat)
-        metrics->addWork(Stage::ConvertInput,
-                         uint64_t(sw) * sh + 2 * uint64_t(cw) * ch);
-    Plane &y = *sourceY;
-    Plane &cb = *sourceU;
-    Plane &cr = *sourceV;
+        metrics->addWork(Stage::ConvertInput, uint64_t(sw) * sh + 2 * uint64_t(cw) * ch);
+
+#if LGCR_ENABLE_CUDA
+    if (d->cudaV4 && hostEstimate) {
+        BPEstimate model;
+        {
+            ScopedCpuTimer timer(metrics, CpuProfileSlot::V4Estimate);
+            model = estimateDegradation(*d, y, cb, cr);
+        }
+        if (auto *f = gpuFrame(model)) return f;
+    }
+#endif
 
     const double rw = double(sw) / cw;
     const double rh = double(sh) / ch;
@@ -267,9 +396,13 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
     const int sourcePlanes[3] = { 0, 0, 0 };
     VSFrame *dst = vsapi->newVideoFrame2(
         &d->viOut.format, d->outW, d->outH, planeSources, sourcePlanes, src, core);
-    // output is 4:4:4: the chroma siting prop no longer applies
-    vsapi->mapDeleteKey(vsapi->getFramePropertiesRW(dst), "_ChromaLocation");
-
+    auto *props = spatialProps(dst, vsapi);
+    if (d->cudaV4) {
+        vsapi->mapSetInt(props, "_LGCR_cuda_pipeline", 0, maReplace);
+        vsapi->mapSetInt(props, "_LGCR_bp_cuda", 0, maReplace);
+        vsapi->mapSetInt(props, "_LGCR_gpu_io", 0, maReplace);
+        vsapi->mapSetInt(props, "_LGCR_gpu_async", 0, maReplace);
+    }
     // Luma: same size -> verbatim copy (a same-size jinc pass would LOW-PASS:
     // jinc(1)=0.18 != 0); scaled -> separable kernel or true 2D radial.
     {
@@ -320,6 +453,12 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
     GuideMaps gm;
     SparseWorkset sparseWorkset;
     bool hasSparseWorkset = false;
+    // The competing model keeps source luma live through detail transfer.
+    const bool refine = d->usesCompetingModels() && d->strength > 0 && (cw != sw || ch != sh);
+    // Same-size detail transfer consumes the tensor once, in display order.
+    // Sparse selection still needs the full trust seed before that pass.
+    const bool streamTensor = refine && sameSize && d->sigma > 0 &&
+                              sw <= (1 << 23) && sh <= (1 << 23);
     std::shared_ptr<const ChromaAxis> frameAxisX, frameAxisY;
     if (d->strength > 0.0) {
         const double trustThreshold = d->algo == 4 ? 0.25 * d->sigma : d->sigma;
@@ -327,18 +466,21 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
             ScopedStageTimer timer(metrics, Stage::BuildGuideMaps);
             gm = buildGuideMaps(y, y, cw, ch, rw, rh, d->shiftX, d->shiftY,
                                 metrics, d->sparse ? trustThreshold : -1.0,
-                                &workspace.scratch);
+                                &workspace.scratch, d->area, streamTensor, streamTensor && !d->radial);
         }
         if (metrics)
             metrics->addWork(Stage::BuildGuideMaps,
                              uint64_t(sw) * sh + uint64_t(cw) * ch);
         if (d->sparse) {
+            assert(!streamTensor || gm.trustSeed.size() == size_t(sw) * sh);
             const int dil = int(std::ceil(d->support * std::max(rw, rh))) + 8;
             std::vector<uint8_t> trustMask;
             {
                 ScopedStageTimer timer(metrics, Stage::BuildTrustMask);
-                trustMask = buildTrustMask(
-                    gm, sw, sh, trustThreshold, dil, metrics);
+                // No later stage needs the original seed. Recycle its full frame.
+                trustMask = gm.trustSeed.empty()
+                    ? buildTrustMask(gm, sw, sh, trustThreshold, dil, metrics)
+                    : dilateTrustMask(std::move(gm.trustSeed), sw, sh, dil, metrics);
             }
             if (metrics) {
                 metrics->addWork(Stage::BuildTrustMask, uint64_t(sw) * sh);
@@ -348,9 +490,10 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
             }
             frameAxisX = cachedChromaAxis(d, sw, d->outW, rw, d->shiftX);
             frameAxisY = cachedChromaAxis(d, sh, d->outH, rh, d->shiftY);
+            ScopedCpuTimer workTimer(metrics, CpuProfileSlot::Workset);
             sparseWorkset = buildSparseWorkset(
                 std::move(trustMask), sw, sh, d->outW, d->outH,
-                *frameAxisX, *frameAxisY, cw, ch);
+                *frameAxisX, *frameAxisY, cw, ch, d->algo != 6 && !d->usesCompetingModels());
             hasSparseWorkset = true;
         }
         uint64_t mutualPixels = uint64_t(cw) * ch;
@@ -393,6 +536,7 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
     }
     Plane &cOutU = *outputU;
     Plane &cOutV = *outputV;
+    AffineMaps af;
     if (d->algo == 4) {
         // Selector: plain base + guided metadata pass. LGF is intentionally
         // delayed until w3 has identified a diagonal-edge ROI.
@@ -570,16 +714,16 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
                         : uint64_t(d->outW) * d->outH);
             }
         }
-    } else if (d->algo == 6) {
+    } else if (d->algo == 6 || d->usesCompetingModels()) {
         // Constrained detail transfer: plain kernel base + g*a*(Y - P(D(Y))).
         // Low frequency and color reference come from the plain kernel; the
         // affine model only supplies the detail the plain path lost.
-        {
+        const bool fuseBase = refine && !d->radial && d->kernel != Kernel::Bilinear;
+        if (!fuseBase) {
             ScopedStageTimer timer(metrics, Stage::BuildBaseChroma);
             plainChroma(d, cb, cr, y, gm, sw, sh, cw, ch, cOutU, cOutV, metrics);
         }
         if (d->strength > 0.0) {
-            AffineMaps af;
             {
                 ScopedStageTimer timer(metrics, Stage::BuildAffineMaps);
                 af = buildAffineMaps(
@@ -591,18 +735,20 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
                 metrics->addWork(Stage::BuildAffineMaps, uint64_t(cw) * ch);
             // These planes are dead before the full-resolution detail stage.
             // Releasing them here lets the allocator reuse their storage.
-            gm.lc = Plane();
-            if (!needsBackProjection) {
+            if (!refine)
+                gm.lc.clear();
+            if (!needsBackProjection && !refine) {
                 cb = Plane();
                 cr = Plane();
             }
             {
                 ScopedStageTimer timer(metrics, Stage::BuildDetail);
-                buildDetailMap(d, y, cw, ch, rw, rh, af, metrics);
+                buildDetailMap(d, y, cw, ch, rw, rh, af, metrics, &workspace.scratch,
+                               hasSparseWorkset ? &sparseWorkset : nullptr);
             }
             if (metrics)
                 metrics->addWork(Stage::BuildDetail, uint64_t(d->outW) * d->outH);
-            if (!d->bm)
+            if (!d->bm && !refine)
                 y = Plane();
             const auto ax = frameAxisX ? frameAxisX
                 : cachedChromaAxis(d, sw, d->outW, rw, d->shiftX);
@@ -615,16 +761,28 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
                 mw = sw;
                 mh = sh;
             }
-            {
-                ScopedStageTimer timer(metrics, Stage::ApplyDetailTransfer);
-                detailTransfer(d, cOutU, cOutV, af, gm, *ax, *ay, mp, mw, mh,
-                               hasSparseWorkset ? &sparseWorkset : nullptr, metrics);
-            }
+            detailTransfer(d, cOutU, cOutV, af, gm, *ax, *ay, mp, mw, mh,
+                           hasSparseWorkset ? &sparseWorkset : nullptr, metrics,
+                           fuseBase ? &cb : nullptr, fuseBase ? &cr : nullptr,
+                           streamTensor ? &y : nullptr);
             if (metrics)
                 metrics->addWork(Stage::ApplyDetailTransfer,
                                  uint64_t(d->outW) * d->outH);
+            if (refine) {
+                af.aU.clear();
+                af.aV.clear();
+                af.g.clear();
+                af.rng.clear();
+                af.detail.clear();
+                gm.jxx.clear();
+                gm.jxy.clear();
+                gm.jyy.clear();
+                gm.ms.clear();
+            } else {
+                af = AffineMaps();
+            }
         }
-    } else if (d->strength == 0.0) {
+    } else if (d->strength == 0.0 && !d->temporalGuided) {
         // Pure kernel A/B reference
         ScopedStageTimer timer(metrics, Stage::BuildBaseChroma);
         plainChroma(d, cb, cr, y, gm, sw, sh, cw, ch, cOutU, cOutV, metrics);
@@ -646,7 +804,32 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
                     reusePlainHull ? &sparseWorkset : nullptr);
             }
         }
+        TemporalWindow window(vsapi);
+        std::vector<TemporalNbr> neighbors;
+        if (radius) {
+            ScopedCpuTimer timer(metrics, CpuProfileSlot::MotionSearch);
+            window.load(d->node, src, n, d->viIn->numFrames, radius, frameCtx);
+            neighbors.reserve(window.frames.size());
+            Plane ny;
+            for (const auto &other : window.frames) {
+                // The guided kernel consumes actual neighboring samples on
+                // the same chroma lattice. A changed siting invalidates it.
+                double sx = -0.5, sy = 0.;
+                chromaSiting(sx, sy, false, fmt, other.frame, vsapi);
+                if (!d->locSet && (sx != d->shiftX || sy != d->shiftY)) continue;
+                auto &nb = neighbors.emplace_back();
+                readInputPlane(ny, other.frame, 0, sw, sh, fmt, vsapi);
+                readInputPlane(nb.u, other.frame, 1, cw, ch, fmt, vsapi);
+                readInputPlane(nb.v, other.frame, 2, cw, ch, fmt, vsapi);
+                blockMatch(y, ny, nb.block, d->tsearch, float(d->tsad), nb.mvx, nb.mvy,
+                           nb.tconf, nb.bw, nb.bh);
+                applyChromaConsistency(cb, cr, nb.u, nb.v, sw, sh, nb.block,
+                                       nb.mvx, nb.mvy, nb.bw, nb.bh, nb.tconf);
+                nb.lc = buildLcMap(ny, cw, ch, rw, rh, d->shiftX, d->shiftY);
+            }
+        }
         ChromaJob job;
+        if (!neighbors.empty()) job.nbrs = &neighbors;
         job.srcU = &cb;
         job.srcV = &cr;
         job.srcY = &y;
@@ -678,14 +861,48 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
         collaborativeChromaFilter(y, cOutU, cOutV, float(d->sigma), metrics);
     }
 
+    Plane activity;
+    if (refine) {
+        ScopedStageTimer timer(metrics, Stage::ApplyGuidedCorrection);
+        refineCompetingModels(needsBackProjection && d->adaptiveBP ? &activity : nullptr,
+                              *d, y, cb, cr, cOutU, cOutV, gm.lc, af,
+                              hasSparseWorkset ? &sparseWorkset : nullptr, &workspace.scratch, metrics);
+        if (metrics)
+            metrics->addWork(Stage::ApplyGuidedCorrection,
+                             hasSparseWorkset ? sparseWorkset.activeOutputPixels
+                                              : uint64_t(d->outW) * d->outH);
+    }
+
+    FringeMask fringeMask;
+    if (d->fringe || (d->fringeBP && needsBackProjection)) {
+        ScopedStageTimer timer(metrics, Stage::ApplyGuidedCorrection);
+        detectFringe(y, cOutU, cOutV, cb, cr, d->shiftX, d->shiftY, fringeMask);
+    }
+
     // Back-projection data consistency: re-downsample the reconstruction and
     // return a fraction of the residual, D_h(C + delta) ~= C_src.
     if (needsBackProjection) {
         ScopedStageTimer timer(metrics, Stage::BackProject);
-        backProject(cOutU, cb, float(d->bp));
-        backProject(cOutV, cr, float(d->bp));
+        BPEstimate model;
+        {
+            ScopedCpuTimer estimateTimer(metrics, CpuProfileSlot::V4Estimate);
+            model = estimateDegradation(*d, y, cb, cr);
+        }
+        if (d->bpKernel != BPKernel::Area) {
+            vsapi->mapSetFloat(props, "_LGCR_bp_lanczos", model.lanczos, maReplace);
+            vsapi->mapSetFloat(props, "_LGCR_bp_triangle", model.triangle, maReplace);
+            vsapi->mapSetFloat(props, "_LGCR_bp_confidence", model.gain, maReplace);
+        }
+        if (model.gain > 0)
+            backProject(model, activity, cOutU, cOutV, cb, cr, *d, &workspace.scratch, metrics);
         if (metrics)
             metrics->addWork(Stage::BackProject, 2 * uint64_t(cw) * ch, 8 * uint64_t(cw) * ch);
+    }
+
+    // Work on the final chroma so the consistency step cannot undo the correction.
+    if (!fringeMask.empty()) {
+        ScopedStageTimer timer(metrics, Stage::ApplyGuidedCorrection);
+        applyFringe(fringeMask, cOutU, cOutV, d->fringeBP, d->fringe);
     }
 
     if (!isFloat || d->bm) {
@@ -720,284 +937,17 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
     return dst;
 }
 
-// ---------------------------------------------------------------------------
-// TRecon: temporal chroma reconstruction (motion-compensated multi-frame)
-// ---------------------------------------------------------------------------
-
-static void VS_CC lgcrFree(void *instanceData, VSCore *, const VSAPI *vsapi);
-
-static std::vector<int> temporalFrameNumbers(int n, int nLast, int trad) {
-    std::vector<int> frames;
-    frames.reserve(2 * trad);
-    for (int k = -trad; k <= trad; ++k) {
-        const int fn = std::clamp(n + k, 0, nLast);
-        if (fn != n && std::find(frames.begin(), frames.end(), fn) == frames.end())
-            frames.push_back(fn);
-    }
-    return frames;
-}
-
-static const VSFrame *VS_CC tReconGetFrame(int n, int activationReason, void *instanceData,
-                                           void **, VSFrameContext *frameCtx, VSCore *core,
-                                           const VSAPI *vsapi) {
-    LGCRData *d = static_cast<LGCRData *>(instanceData);
-    const int trad = d->trad;
-    if (activationReason == arInitial) {
-        const int nLast = d->viIn->numFrames - 1;
-        vsapi->requestFrameFilter(n, d->node, frameCtx);
-        for (const int fn : temporalFrameNumbers(n, nLast, trad))
-            vsapi->requestFrameFilter(fn, d->node, frameCtx);
-        return nullptr;
-    }
-    if (activationReason != arAllFramesReady)
-        return nullptr;
-
-    const int nLast = d->viIn->numFrames - 1;
-    const VSFrame *src = vsapi->getFrameFilter(n, d->node, frameCtx);
-    const VSVideoFormat *fmt = vsapi->getVideoFrameFormat(src);
-
-    // Per-frame H.273 siting (same rules as Recon; subsampled axes only)
-    LGCRData dloc = *d;
-    applyFrameChromaSiting(dloc, fmt, src, vsapi);
-    d = &dloc;
-    const int sw = vsapi->getFrameWidth(src, 0);
-    const int sh = vsapi->getFrameHeight(src, 0);
-    const int cw = vsapi->getFrameWidth(src, 1);
-    const int ch = vsapi->getFrameHeight(src, 1);
-    const bool isFloat = fmt->sampleType == stFloat;
-    const double yScale = isFloat ? 1.0 : 1.0 / double((1 << fmt->bitsPerSample) - 1);
-    const double cOffset = isFloat ? 0.0 : -0.5;
-    const double rw = double(sw) / cw, rh = double(sh) / ch;
-
-    auto extract = [&](const VSFrame *f, Plane &yp, Plane &cbp, Plane &crp) {
-        if (isFloat) {
-            planeToFloat<float>(vsapi->getReadPtr(f, 0), vsapi->getStride(f, 0), yp, sw, sh, 1.0, 0.0);
-            planeToFloat<float>(vsapi->getReadPtr(f, 1), vsapi->getStride(f, 1), cbp, cw, ch, 1.0, 0.0);
-            planeToFloat<float>(vsapi->getReadPtr(f, 2), vsapi->getStride(f, 2), crp, cw, ch, 1.0, 0.0);
-        } else if (fmt->bytesPerSample == 1) {
-            planeToFloat<uint8_t>(vsapi->getReadPtr(f, 0), vsapi->getStride(f, 0), yp, sw, sh, yScale, 0.0);
-            planeToFloat<uint8_t>(vsapi->getReadPtr(f, 1), vsapi->getStride(f, 1), cbp, cw, ch, yScale, cOffset);
-            planeToFloat<uint8_t>(vsapi->getReadPtr(f, 2), vsapi->getStride(f, 2), crp, cw, ch, yScale, cOffset);
-        } else {
-            planeToFloat<uint16_t>(vsapi->getReadPtr(f, 0), vsapi->getStride(f, 0), yp, sw, sh, yScale, 0.0);
-            planeToFloat<uint16_t>(vsapi->getReadPtr(f, 1), vsapi->getStride(f, 1), cbp, cw, ch, yScale, cOffset);
-            planeToFloat<uint16_t>(vsapi->getReadPtr(f, 2), vsapi->getStride(f, 2), crp, cw, ch, yScale, cOffset);
-        }
-    };
-
-    Plane y(sw, sh), cb(cw, ch), cr(cw, ch);
-    extract(src, y, cb, cr);
-
-    // Neighbor frames: extract + luma ME + footprint luma map
-    std::vector<TemporalNbr> nbrs;
-    std::vector<std::unique_ptr<Plane>> store; // keep planes alive
-    std::vector<std::vector<int16_t>> mvStoreX, mvStoreY;
-    std::vector<std::vector<float>> confStore;
-    // reserve: nbrs holds POINTERS into these vectors, reallocation would dangle
-    const std::vector<int> neighborFrames = temporalFrameNumbers(n, nLast, trad);
-    nbrs.reserve(neighborFrames.size());
-    store.reserve(4 * neighborFrames.size());
-    mvStoreX.reserve(neighborFrames.size());
-    mvStoreY.reserve(neighborFrames.size());
-    confStore.reserve(neighborFrames.size());
-    if (d->strength > 0.0) {
-        for (const int fn : neighborFrames) {
-            const VSFrame *nf = vsapi->getFrameFilter(fn, d->node, frameCtx);
-            auto ny = std::make_unique<Plane>(sw, sh);
-            auto nu = std::make_unique<Plane>(cw, ch);
-            auto nv = std::make_unique<Plane>(cw, ch);
-            extract(nf, *ny, *nu, *nv);
-            vsapi->freeFrame(nf);
-            mvStoreX.emplace_back();
-            mvStoreY.emplace_back();
-            confStore.emplace_back();
-            int bw = 0, bh = 0;
-            blockMatch(y, *ny, 16, d->tsearch, float(d->tsad),
-                       mvStoreX.back(), mvStoreY.back(), confStore.back(), bw, bh);
-            applyChromaConsistency(cb, cr, *nu, *nv, sw, sh, 16,
-                                   mvStoreX.back(), mvStoreY.back(), bw, bh,
-                                   confStore.back());
-            auto lc = std::make_unique<Plane>(
-                buildLcMap(*ny, cw, ch, rw, rh, d->shiftX, d->shiftY));
-            TemporalNbr nb;
-            nb.U = nu.get();
-            nb.V = nv.get();
-            nb.lc = lc.get();
-            nb.mvx = &mvStoreX.back();
-            nb.mvy = &mvStoreY.back();
-            nb.tconf = &confStore.back();
-            nb.bw = bw;
-            nb.bh = bh;
-            nb.block = 16;
-            nbrs.push_back(nb);
-            store.push_back(std::move(ny));
-            store.push_back(std::move(nu));
-            store.push_back(std::move(nv));
-            store.push_back(std::move(lc));
-        }
-    }
-
-    VSFrame *dst = vsapi->newVideoFrame(&d->viOut.format, sw, sh, src, core);
-    vsapi->mapDeleteKey(vsapi->getFramePropertiesRW(dst), "_ChromaLocation");
-
-    // Y: same size -> verbatim copy
-    GuideMaps gm;
-    if (d->strength > 0.0) {
-        gm = buildGuideMaps(y, y, cw, ch, rw, rh, d->shiftX, d->shiftY);
-        if (d->ms > 0.0)
-            gm.ms = buildMutualGate(gm.lc, cb, cr, d->sigma);
-    }
-    {
-        if (isFloat)
-            floatToPlane<float>(y, vsapi->getWritePtr(dst, 0), vsapi->getStride(dst, 0), sw, sh, 1.0, 0.0, -1e30f, 1e30f);
-        else if (fmt->bytesPerSample == 1)
-            floatToPlane<uint8_t>(y, vsapi->getWritePtr(dst, 0), vsapi->getStride(dst, 0), sw, sh,
-                                  double((1 << fmt->bitsPerSample) - 1), 0.0, 0, 255);
-        else
-            floatToPlane<uint16_t>(y, vsapi->getWritePtr(dst, 0), vsapi->getStride(dst, 0), sw, sh,
-                                   double((1 << fmt->bitsPerSample) - 1), 0.0,
-                                   0, uint16_t((1 << fmt->bitsPerSample) - 1));
-    }
-
-    Plane cOutU(sw, sh), cOutV(sw, sh);
-    // Sparse mode (off by default here): plain kernel everywhere, guided
-    // correction only near luma structure.
-    std::vector<uint8_t> mask;
-    if (d->sparse && d->strength > 0.0) {
-        const int dil = int(std::ceil(d->support * std::max(rw, rh))) + 8;
-        mask = buildTrustMask(gm, sw, sh, d->sigma, dil);
-        plainChroma(d, cb, cr, y, gm, sw, sh, cw, ch, cOutU, cOutV);
-    }
-    {
-        ChromaJob job;
-        job.srcU = &cb;
-        job.srcV = &cr;
-        job.srcY = &y;
-        job.gm = &gm;
-        job.dstU = &cOutU;
-        job.dstV = &cOutV;
-        job.srcLumaW = sw;
-        job.srcLumaH = sh;
-        job.rw = rw;
-        job.rh = rh;
-        job.shiftX = d->shiftX;
-        job.shiftY = d->shiftY;
-        job.d = d;
-        if (!mask.empty()) {
-            job.mask = mask.data();
-            job.maskW = sw;
-            job.maskH = sh;
-            job.plainU = &cOutU;
-            job.plainV = &cOutV;
-        }
-        if (!nbrs.empty())
-            job.nbrs = &nbrs;
-        reconstructChroma(job);
-    }
-
-    if (d->bm)
-        collaborativeChromaFilter(y, cOutU, cOutV, float(d->sigma));
-
-    for (int p = 0; p < 2; ++p) {
-        const Plane &cOut = (p == 0) ? cOutU : cOutV;
-        const double outScale = isFloat ? 1.0 : double((1 << fmt->bitsPerSample) - 1);
-        const double outOffset = isFloat ? 0.0 : 0.5 * outScale;
-        if (isFloat)
-            floatToPlane<float>(cOut, vsapi->getWritePtr(dst, p + 1), vsapi->getStride(dst, p + 1),
-                                sw, sh, 1.0, 0.0, -1e30f, 1e30f);
-        else if (fmt->bytesPerSample == 1)
-            floatToPlane<uint8_t>(cOut, vsapi->getWritePtr(dst, p + 1), vsapi->getStride(dst, p + 1),
-                                  sw, sh, outScale, outOffset, 0, 255);
-        else
-            floatToPlane<uint16_t>(cOut, vsapi->getWritePtr(dst, p + 1), vsapi->getStride(dst, p + 1),
-                                   sw, sh, outScale, outOffset,
-                                   0, uint16_t((1 << fmt->bitsPerSample) - 1));
-    }
-
-    vsapi->freeFrame(src);
-    return dst;
-}
-
-static void VS_CC tReconCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
-                               const VSAPI *vsapi) {
-    auto d = std::make_unique<LGCRData>();
-    int err = 0;
-    d->node = vsapi->mapGetNode(in, "clip", 0, nullptr);
-    d->viIn = vsapi->getVideoInfo(d->node);
-    const VSVideoFormat *fmt = &d->viIn->format;
-    if (fmt->colorFamily != cfYUV || (fmt->sampleType == stFloat && fmt->bitsPerSample != 32) ||
-        fmt->subSamplingW > 1 || fmt->subSamplingH > 1) {
-        vsapi->mapSetError(out, "TRecon: planar YUV 444/422/420, 8-16 bit int or 32 bit float");
-        vsapi->freeNode(d->node);
-        return;
-    }
-    if (d->viIn->width == 0 || d->viIn->height == 0 || d->viIn->numFrames == 0) {
-        vsapi->mapSetError(out, "TRecon: constant dimensions and frame count required");
-        vsapi->freeNode(d->node);
-        return;
-    }
-    d->outW = d->viIn->width;
-    d->outH = d->viIn->height;
-    d->strength = vsapi->mapGetFloatSaturated(in, "strength", 0, &err); if (err) d->strength = 0.8;
-    d->sigma = vsapi->mapGetFloatSaturated(in, "sigma", 0, &err); if (err) d->sigma = 0.01;
-    d->sratio = vsapi->mapGetFloatSaturated(in, "sratio", 0, &err); if (err) d->sratio = 0.15;
-    d->sdb = vsapi->mapGetFloatSaturated(in, "sdb", 0, &err); if (err) d->sdb = 3.0;
-    d->gsigma = vsapi->mapGetFloatSaturated(in, "gsigma", 0, &err); if (err) d->gsigma = 2.5;
-    d->stretch = vsapi->mapGetFloatSaturated(in, "stretch", 0, &err); if (err) d->stretch = 1.0;
-    d->arMargin = vsapi->mapGetFloatSaturated(in, "ar", 0, &err); if (err) d->arMargin = 0.0;
-    d->ms = vsapi->mapGetFloatSaturated(in, "ms", 0, &err); if (err) d->ms = 1.0;
-    d->trad = vsapi->mapGetIntSaturated(in, "trad", 0, &err); if (err) d->trad = 1;
-    d->tsearch = vsapi->mapGetIntSaturated(in, "tsearch", 0, &err); if (err) d->tsearch = 6;
-    d->tsad = vsapi->mapGetFloatSaturated(in, "tsad", 0, &err); if (err) d->tsad = 0.02;
-    if (d->strength < 0.0 || d->strength > 1.0 || d->sigma <= 0.0 || d->sratio <= 0.0 ||
-        d->sdb <= 0.0 || d->stretch < 0.0 || d->gsigma <= 0.0 || d->ms < 0.0 || d->ms > 1.0 ||
-        d->trad < 0 || d->trad > 8 || d->tsearch < 0 || d->tsearch > 64 || d->tsad <= 0.0) {
-        vsapi->mapSetError(out, "TRecon: invalid parameter range (need 0<=strength<=1, "
-                                "sigma/sratio/sdb/gsigma/tsad>0, stretch>=0, 0<=trad<=8, 0<=tsearch<=64)");
-        vsapi->freeNode(d->node);
-        return;
-    }
-    {
-        const int64_t ri = vsapi->mapGetIntSaturated(in, "ridge", 0, &err);
-        d->ridge = err ? true : (ri != 0);
-        const int64_t bm = vsapi->mapGetIntSaturated(in, "bm", 0, &err);
-        d->bm = err ? false : (bm != 0);
-    }
-    // lanczos3 base kernel; sparse off by default (static-region temporal
-    // averaging is part of the value)
-    d->sparse = false;
-    {
-        const int64_t sp = vsapi->mapGetIntSaturated(in, "sparse", 0, &err);
-        if (!err) d->sparse = (sp != 0);
-    }
-    d->algo = 2;
-    d->taps = 2 * 3;
-    d->support = 3.0;
-    d->kernel = Kernel::Lanczos;
-
-    d->viOut = *d->viIn;
-    if (!vsapi->queryVideoFormat(&d->viOut.format, cfYUV, fmt->sampleType,
-                                 fmt->bitsPerSample, 0, 0, core)) {
-        vsapi->mapSetError(out, "TRecon: failed to query 4:4:4 output format");
-        vsapi->freeNode(d->node);
-        return;
-    }
-
-    LGCRData *data = d.release();
-    VSFilterDependency deps[] = { { data->node, rpGeneral } };
-    vsapi->createVideoFilter(out, "TRecon", &data->viOut, tReconGetFrame, lgcrFree,
-                             fmParallelRequests, deps, 1, data, core);
-}
-
 static void VS_CC lgcrFree(void *instanceData, VSCore *, const VSAPI *vsapi) {
     LGCRData *d = static_cast<LGCRData *>(instanceData);
     vsapi->freeNode(d->node);
     delete d;
 }
 
+template <bool temporal>
 static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
                              const VSAPI *vsapi) {
     auto d = std::make_unique<LGCRData>();
+    FloatOptions read{in, vsapi};
     int err = 0;
 
     d->node = vsapi->mapGetNode(in, "clip", 0, nullptr);
@@ -1031,16 +981,31 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
         return;
     }
 
+    const int algorithm = vsapi->mapGetIntSaturated(in, "algo", 0, &err);
+    if (!err) d->algo = algorithm;
+    else if (temporal) d->algo = 2;
+    if (temporal && (d->algo != 2 && d->algo != 6 && !d->usesCompetingModels())) {
+        fail("TRecon: algo must be 2, 6, 7 or 8");
+        return;
+    }
+    if (d->algo != 2 && d->algo != 4 && d->algo != 6 && !d->usesCompetingModels()) {
+        fail("LGCR: algo must be 2 (guided), 4 (selector), 6 (detail transfer), 7 (competing models) or 8 (fringe protection)");
+        return;
+    }
+    // Preserve the historical Lanczos shorthand Recon(src, taps=N)
+    // and the original kernel for scripts that pin an older algorithm.
+    const bool v4 = d->usesCompetingModels();
+    const bool defaultSpline = v4 && vsapi->mapNumElements(in, "taps") <= 0;
     const char *kname = vsapi->mapGetData(in, "kernel", 0, &err);
-    std::string k = err ? "lanczos" : kname;
+    std::string k = err ? (defaultSpline ? "spline36" : "lanczos") : kname;
     if (k == "bilinear") {
         d->kernel = Kernel::Bilinear;
         d->support = 1.0;
     } else if (k == "bicubic") {
         d->kernel = Kernel::Bicubic;
         d->support = 2.0;
-        d->kp1 = vsapi->mapGetFloatSaturated(in, "b", 0, &err); if (err) d->kp1 = 0.0;
-        d->kp2 = vsapi->mapGetFloatSaturated(in, "c", 0, &err); if (err) d->kp2 = 0.6;
+        d->kp1 = read("b", 0.0);
+        d->kp2 = read("c", 0.6);
     } else if (k == "lanczos") {
         d->kernel = Kernel::Lanczos;
         const int64_t taps = vsapi->mapGetIntSaturated(in, "taps", 0, &err);
@@ -1080,32 +1045,38 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
     }
     d->taps = 2 * static_cast<int>(std::ceil(d->support));
 
-    d->strength = vsapi->mapGetFloatSaturated(in, "strength", 0, &err); if (err) d->strength = 0.8;
-    d->sigma = vsapi->mapGetFloatSaturated(in, "sigma", 0, &err); if (err) d->sigma = 0.01;
-    d->sratio = vsapi->mapGetFloatSaturated(in, "sratio", 0, &err); if (err) d->sratio = 0.15;
-    {
-        const int64_t a = vsapi->mapGetIntSaturated(in, "algo", 0, &err);
-        d->algo = err ? 2 : int(a);
+    d->strength = read("strength", 0.8);
+    d->sigma = read("sigma", 0.01);
+    d->sratio = read("sratio", 0.15);
+    if (temporal) {
+        d->temporalGuided = d->algo == 2;
+        d->trad = vsapi->mapGetIntSaturated(in, "trad", 0, &err);
+        if (err) d->trad = 1;
+        d->tsearch = vsapi->mapGetIntSaturated(in, "tsearch", 0, &err);
+        if (err) d->tsearch = 6;
+        d->tsad = read("tsad", .02);
+        const float sad = static_cast<float>(d->tsad);
+        if (d->viIn->numFrames < 1 || d->trad < 0 || d->trad > 8 ||
+            d->tsearch < 0 || d->tsearch > 64 || sad <= 0 ||
+            !std::isnormal(sad * sad)) {
+            fail("TRecon: known frame count, trad=0..8, tsearch=0..64 and tsad>0 required");
+            return;
+        }
     }
-    if (d->algo != 2 && d->algo != 4 && d->algo != 6) {
-        fail("LGCR: algo must be 2 (guided), 4 (selector) or 6 (detail transfer)");
-        return;
-    }
-    d->sdb = vsapi->mapGetFloatSaturated(in, "sdb", 0, &err);
-    if (err) d->sdb = 3.0;
-    d->stretch = vsapi->mapGetFloatSaturated(in, "stretch", 0, &err); if (err) d->stretch = 1.0;
-    d->gsigma = vsapi->mapGetFloatSaturated(in, "gsigma", 0, &err); if (err) d->gsigma = 2.5;
-    d->rescue = vsapi->mapGetFloatSaturated(in, "rescue", 0, &err); if (err) d->rescue = 1.0;
+    d->sdb = read("sdb", 3.0);
+    d->stretch = read("stretch", 1.0);
+    d->gsigma = read("gsigma", 2.5);
+    d->rescue = read("rescue", 1.0);
     {
         const int64_t ridgeInt = vsapi->mapGetIntSaturated(in, "ridge", 0, &err);
         d->ridge = err ? true : (ridgeInt != 0);
         const int64_t ce = vsapi->mapGetIntSaturated(in, "cedge", 0, &err);
         d->cedge = err ? false : (ce != 0);
     }
-    d->ms = vsapi->mapGetFloatSaturated(in, "ms", 0, &err); if (err) d->ms = 1.0;
-    d->qgate = vsapi->mapGetFloatSaturated(in, "qgate", 0, &err); if (err) d->qgate = 1.0;
-    d->arMargin = vsapi->mapGetFloatSaturated(in, "ar", 0, &err); if (err) d->arMargin = 0.0;
-    d->reg = vsapi->mapGetFloatSaturated(in, "reg", 0, &err); if (err) d->reg = 0.005;
+    d->ms = read("ms", 1.0);
+    d->qgate = read("qgate", 1.0);
+    d->arMargin = read("ar", 0.0);
+    d->reg = read("reg", 0.005);
 
     const char *loc = vsapi->mapGetData(in, "loc", 0, &err);
     if (!err) {
@@ -1122,16 +1093,77 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
     }                     // per-frame by the _ChromaLocation prop)
     {
         const int64_t sp = vsapi->mapGetIntSaturated(in, "sparse", 0, &err);
-        d->sparse = err ? true : (sp != 0);
+        d->sparse = err ? !(temporal && d->algo == 2) : (sp != 0);
         const int64_t bm = vsapi->mapGetIntSaturated(in, "bm", 0, &err);
         d->bm = err ? false : (bm != 0);
     }
-    d->bp = vsapi->mapGetFloatSaturated(in, "bp", 0, &err); if (err) d->bp = 0.0;
+    auto flag = [&](const char *key, bool fallback) {
+        const int64_t value = vsapi->mapGetIntSaturated(in, key, 0, &err);
+        return err ? fallback : value != 0;
+    };
+    d->fringe = flag("fringe", d->algo == 8);
+    d->fringeBP = flag("fringebp", d->fringe);
+    d->area = flag("area", v4);
+    d->soft = flag("soft", true);
+    d->texture = flag("texture", true);
+    d->fallback = flag("fallback", true);
+    d->adaptiveBP = flag("abp", v4);
+    const char *name = vsapi->mapGetData(in, "backend", 0, &err);
+    const std::string backend = err ? "cpu" : std::string(name, vsapi->mapGetDataSize(in, "backend", 0, nullptr));
+    if (backend == "vulkan") {
+        fail("LGCR: the Vulkan compute backend is reserved and not yet implemented");
+        return;
+    }
+    if (backend != "cpu" && backend != "cuda") {
+        fail("LGCR: backend must be cpu, cuda or vulkan");
+        return;
+    }
+    if (backend == "cuda") {
+#if LGCR_ENABLE_CUDA
+        if (!v4) {
+            fail("LGCR: CUDA requires algo=7 or 8");
+            return;
+        }
+        d->cudaV4 = makeCudaV4();
+#else
+        fail("LGCR: CUDA requested on a CPU-only build");
+        return;
+#endif
+    }
+    d->bpFrame = flag("bpframe", true);
+    d->bpSoft = flag("bpsoft", true);
+    d->bpLocal = flag("bplocal", true);
+    d->bpBleed = flag("bpbleed", true);
+    const char *bpName = vsapi->mapGetData(in, "bpkernel", 0, &err);
+    const std::string model = err ? (v4 ? "adaptive" : "area") : bpName;
+    if (model == "area") d->bpKernel = BPKernel::Area;
+    else if (model == "lanczos") d->bpKernel = BPKernel::Lanczos;
+    else if (model == "triangle") d->bpKernel = BPKernel::Triangle;
+    else if (model == "mix") d->bpKernel = BPKernel::Mix;
+    else if (model == "adaptive") d->bpKernel = BPKernel::Adaptive;
+    else if (model == "auto") d->bpKernel = BPKernel::Auto;
+    else if (model == "fit") d->bpKernel = BPKernel::Fit;
+    else if (model == "hard") d->bpKernel = BPKernel::Hard;
+    else {
+        fail("LGCR: bpkernel must be area, lanczos, triangle, mix, auto, adaptive, fit or hard");
+        return;
+    }
+    if (!d->usesCompetingModels() && d->bpKernel != BPKernel::Area) {
+        fail("LGCR: non-area bpkernel requires algo=7 or 8");
+        return;
+    }
+    // Fade the implicit correction to zero with guidance. An explicit
+    // BP gain remains independent, including at strength=0.
+    d->bp = read("bp", v4 ? std::min(d->strength / 0.8, 1.0) : 0.0);
     if (fmt->subSamplingW == 0)
         d->shiftX = 0.0;
     if (fmt->subSamplingH == 0)
         d->shiftY = 0.0;
 
+    if (!read.valid) {
+        fail("LGCR: floating-point parameters must be finite and fit in FP32");
+        return;
+    }
     if (d->strength < 0.0 || d->strength > 1.0 || d->sigma <= 0.0 || d->sratio <= 0.0 ||
         d->sdb <= 0.0 || d->stretch < 0.0 || d->gsigma <= 0.0 || d->reg <= 0.0 ||
         d->bp < 0.0 || d->bp > 1.0 || d->ms < 0.0 || d->ms > 1.0 ||
@@ -1151,9 +1183,90 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
         return;
     }
 
+    if ((d->fringe || d->fringeBP) &&
+        (!v4 || d->strength <= 0 || fmt->subSamplingW != 1 || fmt->subSamplingH != 1 ||
+         d->outW != d->viIn->width || d->outH != d->viIn->height)) {
+        fail("LGCR: experimental fringe correction requires algo=7 or 8, same-size 420 and strength>0");
+        return;
+    }
+    if (d->cudaV4 && (d->kernel != Kernel::Spline36 || !d->area || !d->soft || !d->fallback ||
+                      !d->texture || d->strength <= 0 || fmt->subSamplingW != 1 ||
+                      fmt->subSamplingH != 1 || d->outW != d->viIn->width || d->outH != d->viIn->height)) {
+        fail("LGCR: backend='cuda' requires same-size 420 algo 7 or 8 with Spline36, strength>0");
+        return;
+    }
+    // Keep the published selector reproducible for scripts that explicitly
+    // request it. Never reuse its ID or change their output silently.
+    if (d->algo == 4) {
+        static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+        if (!warned.test_and_set(std::memory_order_relaxed))
+            vsapi->logMessage(mtWarning, "LGCR Recon algo=4 is deprecated and retained for reproduction. "
+                                        "Use algo=7 for new scripts.", core);
+    }
+    const bool fuse = temporal && d->algo != 2 && d->trad && d->strength > 0 && d->viIn->numFrames > 1;
+#ifdef LGCR_GPU_IO
+    d->resident = vsapi->getNodeResidency(d->node) == nrGPU;
+    VSCoreInfo info{};
+    vsapi->getCoreInfo(core, &info);
+    if (d->resident && info.core < 81) {
+        fail("LGCR: external GPU frame handoff requires R81 or later");
+        return;
+    }
+    if (d->resident) {
+        if (!d->cudaV4 || d->needsHostEstimate()) {
+            fail("LGCR: GPU frames require backend='cuda' with adaptive or fixed BP or bp=0");
+            return;
+        }
+    }
+#endif
+    // Host CUDA keeps its reconstructed neighbors in a small device cache.
+    // With R81 the core already caches resident 4:4:4 frames for us.
+    std::shared_ptr<CudaTemporal> gpu;
+#if LGCR_ENABLE_CUDA
+    if (fuse && d->cudaV4) {
+        gpu = makeCudaTemporal(*d);
+        if (d->resident && !gpu) {
+            fail("TRecon: resident frames require an available CUDA device");
+            return;
+        }
+        if (!d->resident && gpu) {
+            createTemporalFilter(out, d->node, *d, profilingEnabled(), core, vsapi, std::move(gpu));
+            return;
+        }
+    }
+#endif
     LGCRData *data = d.release();
-    VSFilterDependency deps[] = { { data->node, rpGeneral } };
-    vsapi->createVideoFilter(out, "LGCR", &data->viOut, lgcrGetFrame, lgcrFree,
+    VSFilterDependency deps[] = {{data->node, data->resident ? rpStrictSpatial : rpGeneral}};
+#ifdef LGCR_GPU_IO
+    if (data->resident && !fuse) {
+        vsapi->createVideoFilterEx(out, "LGCR", &data->viOut, lgcrGetFrame, lgcrFree,
+                                   fmParallel, ffGPUOutput, deps, 1, data, core);
+        return;
+    }
+#endif
+    if (fuse) {
+        VSNode *spatial;
+#ifdef LGCR_GPU_IO
+        if (data->resident)
+            spatial = vsapi->createVideoFilterEx2("LGCR", &data->viOut, lgcrGetFrame, lgcrFree,
+                                                  fmParallel, ffGPUOutput, deps, 1, data, core);
+        else
+#endif
+            spatial = vsapi->createVideoFilter2("LGCR", &data->viOut, lgcrGetFrame, lgcrFree,
+                                                fmParallel, deps, 1, data, core);
+        if (!spatial) {
+            vsapi->mapSetError(out, "TRecon: could not create spatial reconstruction");
+            return;
+        }
+        // Each cached R81 frame may also retain an exportable copy. Start
+        // with the reference window plus four frames for parallel requests,
+        // leaving the core free to shrink the cache under memory pressure.
+        if (data->resident)
+            vsapi->setCacheOptions(spatial, 0, std::min(2 * data->trad + 5, data->viOut.numFrames), -1);
+        createTemporalFilter(out, spatial, *data, profilingEnabled(), core, vsapi, std::move(gpu));
+        return;
+    }
+    vsapi->createVideoFilter(out, temporal ? "TRecon" : "LGCR", &data->viOut, lgcrGetFrame, lgcrFree,
                              fmParallel, deps, 1, data, core);
 }
 
@@ -1165,10 +1278,25 @@ VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI *vspapi) {
                          VAPOURSYNTH_API_VERSION, 0, plugin);
     vspapi->registerFunction(
         "Recon",
-        "clip:vnode;width:int:opt;height:int:opt;kernel:data:opt;taps:int:opt;algo:int:opt;"
+#ifdef LGCR_GPU_IO
+        "clip:vnode:all;"
+#else
+        "clip:vnode;"
+#endif
+        "width:int:opt;height:int:opt;kernel:data:opt;taps:int:opt;algo:int:opt;"
         "b:float:opt;c:float:opt;strength:float:opt;sigma:float:opt;sratio:float:opt;"
-        "sdb:float:opt;stretch:float:opt;gsigma:float:opt;rescue:float:opt;ridge:int:opt;cedge:int:opt;ar:float:opt;reg:float:opt;loc:data:opt;sparse:int:opt;bp:float:opt;ms:float:opt;qgate:float:opt;bm:int:opt",
-        "clip:vnode", lgcrCreate, nullptr, plugin);
+        "sdb:float:opt;stretch:float:opt;gsigma:float:opt;rescue:float:opt;ridge:int:opt;cedge:int:opt;ar:"
+        "float:opt;reg:float:opt;loc:data:opt;sparse:int:opt;bp:float:opt;ms:float:opt;qgate:float:opt;bm:"
+        "int:opt;"
+        "area:int:opt;soft:int:opt;texture:int:opt;fallback:int:opt;abp:int:opt;bpkernel:data:opt;"
+        "bpframe:int:opt;bpsoft:int:opt;bplocal:int:opt;bpbleed:int:opt;backend:data:opt;"
+        "fringe:int:opt;fringebp:int:opt",
+#ifdef LGCR_GPU_IO
+        "clip:vnode:all;",
+#else
+        "clip:vnode",
+#endif
+        lgcrCreate<false>, nullptr, plugin);
     vspapi->registerFunction(
         "Sharpen",
         "clip:vnode;alpha:float:opt;sigma:float:opt;sratio:float:opt;"
@@ -1176,9 +1304,21 @@ VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI *vspapi) {
         "clip:vnode", sharpenCreate, nullptr, plugin);
     vspapi->registerFunction(
         "TRecon",
-        "clip:vnode;strength:float:opt;sigma:float:opt;sratio:float:opt;sdb:float:opt;"
+#ifdef LGCR_GPU_IO
+        "clip:vnode:all;"
+#else
+        "clip:vnode;"
+#endif
+        "strength:float:opt;sigma:float:opt;sratio:float:opt;sdb:float:opt;"
         "gsigma:float:opt;stretch:float:opt;ar:float:opt;ridge:int:opt;sparse:int:opt;ms:float:opt;"
-        "trad:int:opt;tsearch:int:opt;tsad:float:opt;bm:int:opt",
-        "clip:vnode", tReconCreate, nullptr, plugin);
+        "trad:int:opt;tsearch:int:opt;tsad:float:opt;bm:int:opt;"
+        "algo:int:opt;kernel:data:opt;loc:data:opt;bp:float:opt;bpkernel:data:opt;"
+        "fringe:int:opt;fringebp:int:opt;backend:data:opt",
+#ifdef LGCR_GPU_IO
+        "clip:vnode:all;",
+#else
+        "clip:vnode",
+#endif
+        lgcrCreate<true>, nullptr, plugin);
     registerDownsample(plugin, vspapi);
 }

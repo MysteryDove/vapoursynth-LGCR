@@ -91,15 +91,16 @@ def test_strength_and_sparse():
     source = edge_clip(64, 48, F420)
     for name, options in KERNELS:
         args = kernel_args(name, options)
-        zero = core.lgcr.Recon(source, strength=0.0, sparse=0, **args).get_frame(0)
-        tiny = core.lgcr.Recon(source, strength=1e-6, sparse=0, **args).get_frame(0)
-        full = core.lgcr.Recon(source, strength=1.0, sparse=0, **args).get_frame(0)
-        tiny_step = max_diff(zero, tiny)
-        total = max_diff(zero, full)
-        assert tiny_step <= total * 3e-6 + 2e-7, (
-            f"strength discontinuity for {name}: tiny={tiny_step}, total={total}")
+        for preset in (dict(algo=2), {}):
+            zero = core.lgcr.Recon(source, strength=0.0, sparse=0, **args, **preset).get_frame(0)
+            tiny = core.lgcr.Recon(source, strength=1e-6, sparse=0, **args, **preset).get_frame(0)
+            full = core.lgcr.Recon(source, strength=1.0, sparse=0, **args, **preset).get_frame(0)
+            tiny_step = max_diff(zero, tiny)
+            total = max_diff(zero, full)
+            assert tiny_step <= total * 3e-6 + 2e-7, (
+                f"strength discontinuity for {name} {preset}: tiny={tiny_step}, total={total}")
 
-        for algo in (2, 4, 6):
+        for algo in (2, 4, 6, 7):
             dense = core.lgcr.Recon(
                 source, strength=0.8, algo=algo, sparse=0, **args).get_frame(0)
             sparse = core.lgcr.Recon(
@@ -147,7 +148,7 @@ def test_algo6_sparse_affine_roi():
 def test_scalar_avx_matrix():
     for fmt, label in ((F420, "420"), (F422, "422"), (F444, "444")):
         source = edge_clip(48, 32, fmt)
-        for algo in (4, 6):
+        for algo in (4, 6, 7):
             for name, options in (KERNELS[0], KERNELS[4], KERNELS[-1]):
                 args = kernel_args(name, options)
                 avx = core.lgcr.Recon(source, algo=algo, sparse=0, **args).get_frame(0)
@@ -156,13 +157,20 @@ def test_scalar_avx_matrix():
                 error = max_diff(avx, scalar)
                 assert error <= 1e-5, (
                     f"AVX2/scalar mismatch {label}/{algo}/{name}: {error}")
-    print("algo4/6 scalar-vs-AVX2 matrix: OK")
+    for loc in range(6):
+        source = edge_clip(50, 34, F420).std.SetFrameProp(prop="_ChromaLocation", intval=loc)
+        for model in ("auto","mix","adaptive"):
+            args = dict(algo=7, bp=1, abp=int(model != "mix"), taps=4, bpkernel=model)
+            avx = core.lgcr.Recon(source, **args).get_frame(0)
+            scalar = core.lgcr_scalar.Recon(source, **args).get_frame(0)
+            assert max_diff(avx, scalar) <= 1e-5
+    print("algo4/6/7 scalar-vs-AVX2 matrix: OK")
 
 
 def test_scaled_separable_cache():
     source = edge_clip(48, 32, F420)
     for width, height in ((13, 7), (96, 64), (31, 7)):
-        for algo in (2, 6):
+        for algo in (2, 6, 7):
             args = dict(width=width, height=height, kernel="lanczos", taps=4,
                         algo=algo, sparse=1, strength=0.8)
             avx = core.lgcr.Recon(source, **args).get_frame(0)

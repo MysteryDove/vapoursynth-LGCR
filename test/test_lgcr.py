@@ -51,10 +51,10 @@ gt = blank.std.ModifyFrame(blank, make_gt)
 src420 = gt.resize.Bilinear(format=FMT420)
 
 core.std.LoadPlugin(os.environ.get("LGCR_PLUGIN", os.path.join(ROOT, "liblgcr.so")))
-plain = core.lgcr.Recon(src420, kernel="lanczos", taps=3, strength=0.0, ar=-1.0)
-guided = core.lgcr.Recon(src420, kernel="lanczos", taps=3, strength=0.8)
+plain = core.lgcr.Recon(src420, algo=2, kernel="lanczos", taps=3, strength=0.0, ar=-1.0)
+guided = core.lgcr.Recon(src420, algo=2, kernel="lanczos", taps=3, strength=0.8)
 guided_explicit_rescue = core.lgcr.Recon(
-    src420, kernel="lanczos", taps=3, strength=0.8, rescue=1.0)
+    src420, algo=2, kernel="lanczos", taps=3, strength=0.8, rescue=1.0)
 
 fgt = gt.get_frame(0)
 fplain = plain.get_frame(0)
@@ -123,7 +123,7 @@ failed = failed or max_rescue_default_diff != 0.0
 
 # Cross-check scalar build vs AVX2 build
 core.std.LoadPlugin(os.environ.get("LGCR_PLUGIN_SCALAR", os.path.join(ROOT, "liblgcr_scalar.so")))
-scalar = core.lgcr_scalar.Recon(src420, kernel="lanczos", taps=3, strength=0.8)
+scalar = core.lgcr_scalar.Recon(src420, algo=2, kernel="lanczos", taps=3, strength=0.8)
 fscalar = scalar.get_frame(0)
 maxdc = 0.0
 for p in (0, 1, 2):

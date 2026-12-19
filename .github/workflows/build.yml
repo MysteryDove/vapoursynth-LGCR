@@ -20,11 +20,13 @@ jobs:
           python-version: "3.12"
 
       - name: Install VapourSynth runtime and test dependencies
-        run: python -m pip install "VapourSynth==79" numpy pillow
+        run: python -m pip install "VapourSynth==79" numpy pillow scipy "meson>=1.2" ninja
 
       - name: Run correctness gates
         run: |
           VSINCLUDE="$(python -c 'import pathlib, vapoursynth; print(pathlib.Path(vapoursynth.__file__).parent / "include")')"
+          meson setup build -Dvsinclude="$VSINCLUDE"
+          meson test -C build --print-errorlogs
           make check VSINCLUDE="$VSINCLUDE" PYTHON=python -j"$(nproc)"
           make asan-check VSINCLUDE="$VSINCLUDE" PYTHON=python -j"$(nproc)"
 
@@ -33,6 +35,22 @@ jobs:
           name: lgcr-linux-x86_64
           path: liblgcr.so
 
+  neon:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build native AArch64 fixtures and compare against scalar
+        run: |
+          python -m pip install "meson>=1.2" ninja numpy
+          git clone --depth 1 --branch "$VS_TAG" https://github.com/vapoursynth/vapoursynth.git "$RUNNER_TEMP/vs"
+          meson setup build -Dsimd=neon -Dvsinclude="$RUNNER_TEMP/vs/include"
+          meson compile -C build
+          meson test -C build --print-errorlogs pipeline plane sparse_workset v4 v4_scalar
+          python test/compare_v4.py build/test_v4_scalar build/test_v4 --benchmark
+
   windows:
     runs-on: windows-latest
     steps:
@@ -40,6 +58,10 @@ jobs:
 
       - uses: ilammy/msvc-dev-cmd@v1
 
+      - name: Fetch Highway headers
+        run: |
+          python -m pip install "meson>=1.2"
+          meson subprojects download highway
       - name: Fetch VapourSynth headers
         shell: cmd
         run: git clone --depth 1 --branch %VS_TAG% https://github.com/vapoursynth/vapoursynth.git %RUNNER_TEMP%\vs
@@ -47,11 +69,11 @@ jobs:
       - name: Build lgcr.dll (AVX2)
         shell: cmd
         run: >
-          cl /nologo /O2 /std:c++17 /arch:AVX2 /EHsc /D_USE_MATH_DEFINES
+          cl /nologo /O2 /std:c++17 /arch:AVX2 /DLGCR_SIMD=1 /Isubprojects\highway-1.3.0 /EHsc /D_USE_MATH_DEFINES
           /DLGCR_ENABLE_CUDA=0 /DLGCR_VERSION_MAJOR=2 /DLGCR_VERSION_MINOR=1
           /I%RUNNER_TEMP%\vs\include /LD
           src\pipeline.cpp src\cuda_backend.cpp src\workspace.cpp src\maps.cpp src\kernels.cpp
-          src\recon.cpp src\algos.cpp src\bm.cpp src\downsample.cpp src\plugin.cpp
+          src\recon.cpp src\algos.cpp src\algo7.cpp src\degradation.cpp src\bm.cpp src\downsample.cpp src\temporal.cpp src\plugin.cpp
           /Fe:lgcr.dll
 
       - uses: actions/upload-artifact@v4

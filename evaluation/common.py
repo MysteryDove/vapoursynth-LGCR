@@ -187,7 +187,11 @@ def downsample_matrix(n: int, kind: str, shift: float) -> np.ndarray:
         raise ValueError("4:2:0 evaluation requires even dimensions")
     positions = (np.arange(n // 2) + 0.5) * 2.0 - 0.5 + shift
     source = np.arange(n, dtype=np.float64)[None, :]
-    if kind == "box":
+    if kind == "area":
+        # Pixel coverage with a centered 2-pixel aperture. Keep the original
+        # half-open box below for all frozen v0.1 experiments.
+        weights = np.clip(1.5 - np.abs(source - positions[:, None]), 0.0, 1.0)
+    elif kind == "box":
         weights = ((source >= positions[:, None] - 1.0) &
                    (source < positions[:, None] + 1.0)).astype(np.float64)
     else:

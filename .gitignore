@@ -19,3 +19,9 @@ __pycache__/
 
 # Locally acquired evaluation media (manifests stay tracked)
 evaluation/corpora/data/
+
+# Meson and downloaded Highway sources
+/build*/
+/subprojects/highway-*/
+/subprojects/packagecache/
+/subprojects/.wraplock

@@ -24,10 +24,6 @@
 #include "pipeline.h"
 #include "backend.h"
 
-#ifdef __AVX2__
-#include <immintrin.h>
-#endif
-
 #ifndef LGCR_SUFFIX
 #define LGCR_SUFFIX ""
 #endif
@@ -120,13 +116,24 @@ inline double kernelSupport(Kernel k, double p1) {
 // Filter data
 // ---------------------------------------------------------------------------
 
+enum class BPKernel { Area, Lanczos, Triangle, Mix, Auto, Fit, Hard, Adaptive };
+
+struct BPEstimate {
+    float lanczos = 0;
+    float triangle = 0;
+    float gain = 1;
+};
+
+struct CudaV4;
 struct LGCRData {
+    std::shared_ptr<CudaV4> cudaV4;
+    bool resident = false;
     VSNode *node = nullptr;
     const VSVideoInfo *viIn = nullptr;
     VSVideoInfo viOut{};
 
     int outW = 0, outH = 0;          // output (luma) dimensions
-    Kernel kernel = Kernel::Lanczos;
+    Kernel kernel = Kernel::Spline36;
     double kp1 = 3.0, kp2 = 0.6;     // lanczos taps / bicubic b,c
     int taps = 6;                    // support width in taps (even)
     double support = 3.0;
@@ -142,16 +149,31 @@ struct LGCRData {
     double stretch = 1.0;            // along-edge support stretch (0 = isotropic)
     double gsigma = 2.5;             // guided-bump width sigma (luma px)
     double rescue = 1.0;             // phase-zero additive rescue scale [0,1]
-    int algo = 2;                    // 2=guided selector, 4=hybrid selector, 6=detail transfer
+    int algo = 7;                    // 2=guided, 4=hybrid selector, 6=detail transfer, 7=competing models, 8=fringe protection
     bool ridge = true;               // thin-line (ridge) detection (algo 2/4)
     bool cedge = false;              // EXPERIMENTAL: wide-chroma-transition fade (off, see README)
     double ms = 1.0;                 // mutual-structure gate strength (algo 2/4/6, TRecon)
     double qgate = 1.0;              // algo=6 affine-credibility gate strength [0,1]
     bool sparse = true;              // sparse correction: guide only near luma structure
+    bool area = false;             // pixel coverage instead of half-open footprint
+    bool soft = true;              // algo7: test the soft-edge alternative
+    bool texture = true;           // algo7: reject inconsistent gradient directions
+    bool fallback = true;          // fade to the Algo 6 base on evidence of chroma blur
+    BPKernel bpKernel = BPKernel::Area;
+    bool needsHostEstimate() const {
+        return bp > 0 && (bpKernel == BPKernel::Auto || bpKernel == BPKernel::Fit ||
+                          bpKernel == BPKernel::Hard);
+    }
+    bool bpFrame = true, bpSoft = true, bpLocal = true, bpBleed = true; // adaptive model only
+    bool usesCompetingModels() const { return algo == 7 || algo == 8; }
+    bool fringe = false;            // suppress complementary fringes on bright lines
+    bool fringeBP = false;          // limit reinforcing updates on the reconstructed grid
+    bool adaptiveBP = false;       // attenuate unreliable LR residuals jointly in U/V
     bool locSet = false;             // loc param explicitly given (else read _ChromaLocation)
     double bp = 0.0;                 // back-projection data-consistency gain (420 same-size)
     bool bm = false;                 // optional BM3D-style collaborative chroma refinement
-    int trad = 1;                    // TRecon: temporal radius (frames each side)
+    bool temporalGuided = false;     // Preserve Algo 2 TRecon accumulation, even at strength=0
+    int trad = 0;                    // TRecon defaults to one frame on each side
     int tsearch = 6;                 // TRecon: ME search range (luma px, integer)
     double tsad = 0.02;              // TRecon: ME SAD-per-pixel confidence scale
     double arMargin = 0.0;           // anti-ringing hull margin (<0 disables)
@@ -465,6 +487,12 @@ private:
 
 // Bilinear sample of a plane at fractional position (coords in sample units)
 inline float bilinear(const Plane &p, double x, double y) {
+    // Tangent sampling can reach beyond the integer range for a very
+    // large stretch. Leave room for the adjacent tap before adding one.
+    if (!(x >= INT32_MIN && x < INT32_MAX && y >= INT32_MIN && y < INT32_MAX)) {
+        x = std::min(double(INT32_MAX - 1), std::max(double(INT32_MIN), x));
+        y = std::min(double(INT32_MAX - 1), std::max(double(INT32_MIN), y));
+    }
     const int x0 = static_cast<int>(std::floor(x));
     const int y0 = static_cast<int>(std::floor(y));
     const float fx = static_cast<float>(x - x0);
@@ -515,6 +543,13 @@ struct TensorDirection {
 
 inline TensorDirection principalTensorDirection(float jxx, float jxy, float jyy) {
     TensorDirection direction;
+    // Squaring the tensor can overflow even with finite signed luma.
+    // A common power of two preserves its axes and relative eigenvalues.
+    if (jxx + jyy > 0x1p62f) {
+        jxx *= 0x1p-68f;
+        jxy *= 0x1p-68f;
+        jyy *= 0x1p-68f;
+    }
     const float difference = jxx - jyy;
     const float sum = jxx + jyy;
     const float cross = 2.0f * jxy;
@@ -556,7 +591,19 @@ GuideMaps buildGuideMaps(const Plane &structY, const Plane &lcY, int cw, int ch,
                          double rw, double rh, double shiftX, double shiftY,
                          PipelineMetrics *metrics = nullptr,
                          double trustSigma = -1.0,
-                         FrameScratchAllocator *scratch = nullptr);
+                         FrameScratchAllocator *scratch = nullptr, bool area = false,
+                         bool deferTensor = false, bool reuseDetail = false);
+
+// Three cached gradient rows and their vertical products. For same-size
+// detail transfer, prepare a short tensor band including bilinear lookahead.
+struct TensorRows {
+    std::array<std::vector<float>, 3> gxRows, gyRows;
+    std::array<int, 3> rowIds{{-1, -1, -1}};
+    std::vector<float> verticalXX, verticalXY, verticalYY;
+    int first = -1;
+    int prepare(const Plane &src, GuideMaps &band, int y, PipelineMetrics *metrics,
+                const SparseWorkset *workset);
+};
 
 // Mutual-structure co-edge gate at chroma res (maps.cpp). rho-correlation of
 // luma/chroma gradient profiles along the luma edge normal; 1 = confirmed
@@ -590,6 +637,8 @@ std::array<Plane, 2> buildYcFilteredMaps(
 // Sparse trust mask: 1 where the output pixel's support window may touch a
 // luma structure worth guiding by (tensor energy over threshold), dilated by
 // the support radius. 0 = plain kernel is provably sufficient.
+std::vector<uint8_t> dilateTrustMask(std::vector<uint8_t> mask, int outW, int outH,
+                                     int dilateRadius, PipelineMetrics *metrics);
 std::vector<uint8_t> buildTrustMask(const GuideMaps &gm, int outW, int outH,
                                     double sigma, int dilateRadius,
                                     PipelineMetrics *metrics = nullptr);
@@ -604,6 +653,11 @@ struct WeightTable {
     std::vector<int> start; // first source tap index per output sample
     std::vector<float> w;   // n * sup weights, normalized
 };
+
+// Pixel coverage of a width-2 aperture, truncated and normalized at borders.
+WeightTable areaWeights(int sourceSize, int targetSize, double shift);
+Plane areaGuide(const Plane &source, int cw, int ch, double sx, double sy,
+                FrameScratchAllocator *scratch, bool reuseDetail = false);
 
 // Standalone 4:4:4 -> 4:2:0 filter. It deliberately does not share the Recon
 // frame pipeline: source samples are read in place and only short row rings are
@@ -625,6 +679,16 @@ struct DownsampleData {
 WeightTable buildWeights(int srcN, int dstN, Kernel k, double kp1, double kp2,
                          double support, double shift /* source units */);
 
+WeightTable softened(const WeightTable &aperture);
+void applyFrameChromaSiting(LGCRData &d, const VSVideoFormat *fmt, const VSFrame *frame, const VSAPI *api);
+#if LGCR_ENABLE_CUDA
+std::shared_ptr<CudaV4> makeCudaV4();
+bool reconstructCuda(const LGCRData &d, const VSFrame *src, VSFrame *dst, const VSAPI *api,
+                     VSCore *core, BPEstimate &model, bool &async, unsigned char *packed444 = nullptr);
+void writeCudaProps(VSFrame *dst, const LGCRData &d, const BPEstimate &model, bool async, const VSAPI *api);
+#endif
+void resampleRegion(const Plane &src, Plane &tmp, Plane &dst, const WeightTable &tx,
+                    const WeightTable &ty, int left, int top, int right, int bottom);
 void resampleH(const Plane &src, Plane &dst, const WeightTable &t);
 void resampleV(const Plane &src, Plane &dst, const WeightTable &t);
 
@@ -640,23 +704,21 @@ inline float lutLookup(const float *lut, int n, float idx) {
     return lut[i0] + (lut[i0 + 1] - lut[i0]) * fr;
 }
 
-#ifdef __AVX2__
-inline __m256 lutLookup8(const float *lut, int n, __m256 idx) {
-    __m256i i0 = _mm256_cvttps_epi32(idx);
-    i0 = _mm256_max_epi32(i0, _mm256_setzero_si256());
-    i0 = _mm256_min_epi32(i0, _mm256_set1_epi32(n - 2));
-    const __m256 fi0 = _mm256_cvtepi32_ps(i0);
-    const __m256 fr = _mm256_min_ps(_mm256_sub_ps(idx, fi0), _mm256_set1_ps(1.0f));
-    const __m256i one = _mm256_set1_epi32(1);
-    const __m256 a = _mm256_i32gather_ps(lut, i0, 4);
-    const __m256 b = _mm256_i32gather_ps(lut, _mm256_add_epi32(i0, one), 4);
-    return _mm256_fmadd_ps(_mm256_sub_ps(b, a), fr, a);
+#if LGCR_SIMD
+inline FloatVec lutLookupVec(const float *lut, int n, FloatVec idx) {
+    IndexVec i0 = hn::ConvertTo(di, idx);
+    i0 = hn::Max(i0, hn::Zero(di));
+    i0 = hn::Min(i0, hn::Set(di, n - 2));
+    const FloatVec fi0 = hn::ConvertTo(df, i0);
+    const FloatVec fr = hn::Min(hn::Sub(idx, fi0), hn::Set(df, 1.0f));
+    const IndexVec one = hn::Set(di, 1);
+    const FloatVec a = hn::GatherIndex(df, lut, i0);
+    const FloatVec b = hn::GatherIndex(df, lut, hn::Add(i0, one));
+    return hn::MulAdd(hn::Sub(b, a), fr, a);
 }
 
-// Fast reciprocal: rcp + one Newton-Raphson step (~22-bit precision, fine for weights)
-inline __m256 rcpNR(__m256 x) {
-    const __m256 r = _mm256_rcp_ps(x);
-    return _mm256_mul_ps(r, _mm256_fnmadd_ps(x, r, _mm256_set1_ps(2.0f)));
+inline FloatVec rcpNR(FloatVec x) {
+    return NativeBackend::rcp(x);
 }
 #endif
 
@@ -727,10 +789,9 @@ struct ChromaJob {
 // block matching on luma; each neighbor contributes its actual chroma
 // samples (phase diversity: odd luma-pel motion shifts the 420 phase).
 struct TemporalNbr {
-    const Plane *U, *V;          // neighbor chroma (chroma res)
-    const Plane *lc;             // neighbor footprint luma map (chroma res)
-    const std::vector<int16_t> *mvx, *mvy; // block motion field (luma px)
-    const std::vector<float> *tconf;       // per-block match confidence [0,1]
+    Plane u, v, lc;                    // chroma and footprint luma
+    std::vector<int16_t> mvx, mvy;      // block motion in luma pixels
+    std::vector<float> tconf;           // per-block confidence
     int bw = 0, bh = 0;          // block grid dimensions
     int block = 16;              // block size in luma px
 };
@@ -788,7 +849,7 @@ struct SparseWorkset {
 SparseWorkset buildSparseWorkset(std::vector<uint8_t> mask, int maskWidth,
                                  int maskHeight, int outputWidth, int outputHeight,
                                  const ChromaAxis &ax, const ChromaAxis &ay,
-                                 int chromaWidth, int chromaHeight);
+                                 int chromaWidth, int chromaHeight, bool indices = true);
 
 struct RadialWeightTable {
     int supportX = 0, supportY = 0;
@@ -841,7 +902,7 @@ void plainPlane(const LGCRData *d, const Plane &src,
 using PlainPlaneRowSink = void (*)(void *context, int y, const float *row);
 void plainPlaneRows(const LGCRData *d, const Plane &src,
                     int sw, int sh, int cw, int ch,
-                    PlainPlaneRowSink sink, void *context);
+                    PlainPlaneRowSink sink, void *context, const SparseWorkset *workset = nullptr);
 
 // ---------------------------------------------------------------------------
 // Alternative algorithms (algos.cpp)
@@ -892,7 +953,12 @@ void blendSelectorCompressed(Plane &outU, Plane &outV,
                              const SparseWorkset &workset, float lam,
                              PipelineMetrics *metrics = nullptr);
 
-void backProject(Plane &cOut, const Plane &cSrc, float bp);
+BPEstimate estimateDegradation(const LGCRData &d, const Plane &y, const Plane &u, const Plane &v);
+WeightTable bpWeights(int n, double shift, BPKernel kernel);
+WeightTable bpTranspose(const WeightTable &forward);
+
+void backProject(const BPEstimate &model, const Plane &activity, Plane &outU, Plane &outV, const Plane &u, const Plane &v,
+                 const LGCRData &d, FrameScratchAllocator *scratch, PipelineMetrics *metrics = nullptr);
 
 // ---------------------------------------------------------------------------
 // algo=6: constrained detail transfer (maps + application)
@@ -916,6 +982,8 @@ struct AffineMaps {
     Plane mnU, mxU, mnV, mxV; // 5x5 window hull per plane (chroma res)
     Plane rng;         // max(U,V) window range, for the magnitude cap
     Plane degradedLuma; // consensus D(Y), consumed by BuildDetail
+    std::array<Plane, 2> guides; // algo7 reuses triangle and cubic guides
+    std::vector<uint8_t> possibleFit; // Conservative algo7 candidates. Empty disables pruning.
     AffineMaps() = default;
 };
 
@@ -928,14 +996,29 @@ AffineMaps buildAffineMaps(const LGCRData *d, const Plane &y, const Plane &cb,
 
 void buildDetailMap(const LGCRData *d, const Plane &y, int cw, int ch,
                     double rw, double rh, AffineMaps &maps,
-                    PipelineMetrics *metrics = nullptr);
+                    PipelineMetrics *metrics = nullptr,
+                    FrameScratchAllocator *scratch = nullptr,
+                    const SparseWorkset *workset = nullptr);
+
+// Run the detail correction once both base rows for a given y are ready.
+void plainChromaRows(const LGCRData &d, const Plane &cb, const Plane &cr,
+                     Plane &outU, Plane &outV, const ChromaAxis &ax, const ChromaAxis &ay,
+                     void (*consume)(void *, int), void *context, PipelineMetrics *metrics);
 
 void detailTransfer(const LGCRData *d, Plane &outU, Plane &outV,
                     const AffineMaps &af, const GuideMaps &gm,
                     const ChromaAxis &ax, const ChromaAxis &ay,
                     const uint8_t *mask, int maskW, int maskH,
                     const SparseWorkset *workset = nullptr,
-                    PipelineMetrics *metrics = nullptr);
+                    PipelineMetrics *metrics = nullptr,
+                    const Plane *cb = nullptr, const Plane *cr = nullptr,
+                    const Plane *tensorSource = nullptr);
+
+void refineCompetingModels(Plane *activity, const LGCRData &d, const Plane &luma,
+                           const Plane &u, const Plane &v, Plane &outU, Plane &outV,
+                           const Plane &box, const AffineMaps &af,
+                           const SparseWorkset *workset, FrameScratchAllocator *scratch,
+                           PipelineMetrics *metrics = nullptr);
 
 // Integer-pel luma block matching (TRecon). Fills mvx/mvy/conf on a
 // blockSize grid; conf = matchQuality x observability, where observability
@@ -994,6 +1077,26 @@ void planeToFloat(const uint8_t *src, ptrdiff_t srcStride, Plane &dst, int w, in
     }
 }
 
+// Use the host's float planes directly. Integer planes are normalized
+// once into the caller's reusable storage.
+inline void readInputPlane(Plane &plane, const VSFrame *frame, int p, int w, int h,
+                           const VSVideoFormat *fmt, const VSAPI *api) {
+    const auto *data = api->getReadPtr(frame, p);
+    const auto stride = api->getStride(frame, p);
+    if (fmt->sampleType == stFloat) {
+        plane = Plane::readOnlyView(reinterpret_cast<const float *>(data), w, h,
+                                    int(stride / sizeof(float)));
+        return;
+    }
+    plane.resizeDiscard(w, h);
+    const double scale = 1. / ((1 << fmt->bitsPerSample) - 1);
+    const double offset = p ? -.5 : 0.;
+    if (fmt->bytesPerSample == 1)
+        planeToFloat<uint8_t>(data, stride, plane, w, h, scale, offset);
+    else
+        planeToFloat<uint16_t>(data, stride, plane, w, h, scale, offset);
+}
+
 template <typename T>
 void floatToPlane(const Plane &src, uint8_t *dst, ptrdiff_t dstStride, int w, int h,
                   double scale, double offset, T lo, T hi) {
@@ -1005,8 +1108,10 @@ void floatToPlane(const Plane &src, uint8_t *dst, ptrdiff_t dstStride, int w, in
                 drow[x] = static_cast<float>(s[x] * scale + offset);
         } else {
             for (int x = 0; x < w; ++x) {
-                const int v = static_cast<int>(s[x] * float(scale) + float(offset) + 0.5f);
-                drow[x] = static_cast<T>(std::clamp(v, int(lo), int(hi)));
+                // An unclamped high-pass can exceed even the signed integer
+                // range. Saturate in float before the conversion.
+                const float v = s[x] * float(scale) + float(offset) + 0.5f;
+                drow[x] = static_cast<T>(std::min(std::max(float(lo), v), float(hi)));
             }
         }
     }

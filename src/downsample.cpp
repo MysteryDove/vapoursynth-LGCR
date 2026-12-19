@@ -127,39 +127,219 @@ struct OutputPlane {
     }
 };
 
+// Quality 3 works on the chroma gradients themselves, including isoluminant
+// edges. Center each window on the requested sample, with nine taps at an
+// integer coordinate and ten at a half pixel. Both axes use the same filter.
+using ChromaWindow = const float *const *;
+
+// Horizontal windows use the even and odd rows produced by splitRow.
+// Two base pointers suffice for every tap. Vertical taps index the ring.
+template <bool Horizontal>
+const float *tap(ChromaWindow rows, int i, int x) {
+    if constexpr (Horizontal) return rows[i % 2] + x + i / 2;
+    return rows[i] + x;
+}
+
+template <int N, class B, bool Horizontal>
+int adaptChroma(ChromaWindow u, ChromaWindow v, float *outU, float *outV,
+                int x, int width, float strength) {
+    static_assert(N == 9 || N == 10);
+    using V = typename B::Vec;
+    const auto splat = B::set1;
+    const auto unit = [](V a) { return B::min(B::set1(1.0f), B::max(B::zero(), a)); };
+    for (; x + B::lanes <= width; x += B::lanes) {
+        V energy = B::zero(), flank = B::zero(), correlation = B::zero();
+        V lag2 = B::zero(), lag4 = B::zero(), span = B::zero();
+        // A sinusoidal gradient g satisfies g[i-1]+g[i+1] = 2 cos(w) g[i].
+        // The sign of cos(w) tells us which side of the 4:2:0 cutoff a
+        // sinusoid lies on. Comparing two- and four-pixel differences
+        // distinguishes an isolated edge from a repeating stripe pattern.
+        auto measure = [&](ChromaWindow src) {
+            auto p = [&](int i) { return B::load(tap<Horizontal>(src, i, x)); };
+            const V net = p(N - 1) - p(0);
+            span = B::fmadd(net, net, span);
+            if constexpr (N == 10) {
+                const V sides = p(3) - p(6);
+                flank = B::fmadd(sides, sides, flank);
+            }
+            // Accumulate both statistics together so SIMD can reuse each
+            // loaded sample without keeping the whole window in registers.
+            for (int i = 2; i < N - 2; ++i) {
+                if (i < N - 3) {
+                    const V g = p(i + 1) - p(i);
+                    const V neighbors = (p(i) - p(i - 1)) + (p(i + 2) - p(i + 1));
+                    energy = B::fmadd(g, g, energy);
+                    correlation = B::fmadd(g, neighbors, correlation);
+                }
+                const V g2 = p(i + 1) - p(i - 1);
+                const V g4 = p(i + 2) - p(i - 2);
+                lag2 = B::fmadd(g2, g2, lag2);
+                lag4 = B::fmadd(g4, g4, lag4);
+            }
+        };
+        measure(u);
+        measure(v);
+
+        // Pool U and V so both channels follow the same edge. The energy
+        // floor keeps nearly flat regions from amplifying quantization noise.
+        const V eps = splat(1.0e-6f);
+        const V inv = B::rcp(energy + eps);
+        const V cosine = splat(0.5f) * correlation * inv;
+        const V repeat = (splat(0.5f) * lag4 - lag2) * B::rcp(lag2 + eps);
+
+        V gain, cutoff, pairWeight = B::zero(), boxWeight = B::zero();
+        if constexpr (N == 9) {
+            // A narrow stroke returns to its starting color. Limit the pull
+            // toward one pixel so moving between sample phases costs less
+            // color. A step with a distinct endpoint keeps full gain.
+            const V support = splat(8.0f) * span + splat(0.25f) * (energy + B::abs(correlation));
+            gain = splat(0.55f) * B::min(energy, support) * inv;
+            cutoff = splat(0.65f) + B::min(B::zero(), repeat);
+        } else {
+            // Keep the original 0.8 limit on a step to avoid shimmer as
+            // it moves. Unequal flanks support a stronger pull on a stroke
+            // that returns to its starting color.
+            const V limit = energy - splat(0.20f) * B::min(energy, span);
+            gain = B::min(limit, span + flank + splat(0.25f) * energy) * inv;
+            cutoff = B::min(splat(0.50f), splat(0.85f) + repeat);
+            // A single-pixel pulse has opposite gradients (correlation
+            // equals -energy). Reject repeating four-pixel stripes via lag4.
+            // Reserve a quarter of the blend for a phase-stable box average.
+            const V guard = span + B::abs(correlation + energy);
+            pairWeight = unit((B::min(flank, lag4) - guard) * inv) * splat(0.75f);
+            boxWeight = unit((B::min(energy, lag4) - guard) * inv) * splat(0.25f);
+        }
+        const V sharp = gain * unit((splat(0.65f) - cosine) * splat(3.0f)) *
+                        unit((cosine + cutoff) * splat(N == 9 ? 4.0f : 6.0f));
+        // Pull in the shoulders of soft edges. Fade the correction where
+        // the gradient is nearly constant to preserve smooth shading.
+        const V ramp = unit(B::min(B::fmadd(span, inv, splat(-2.0f)),
+                                   (splat(1.0f) - cosine) * splat(6.0f)));
+        const V edge = B::max(sharp, splat(0.40f) * ramp);
+        // A period-four sinusoid has cosine zero. Fully suppress it at
+        // the cutoff while leaving isolated strokes to the pulse test.
+        const V alias = unit(B::fmadd(splat(-8.0f), cosine, splat(1.0f))) *
+                        unit((splat(-0.65f) - repeat) * splat(5.0f));
+
+        auto apply = [&](ChromaWindow src, float *out) {
+            auto p = [&](int i) { return B::load(tap<Horizontal>(src, i, x)); };
+            const V base = B::load(out + x);
+            const V center = (p(4) + p(N - 5)) * splat(0.5f);
+            V lo = p(3), hi = lo;
+            for (int i = 4; i < N - 3; ++i) {
+                lo = B::min(lo, p(i));
+                hi = B::max(hi, p(i));
+            }
+            // Favor the nearest color at an isolated edge. Clamp negative
+            // lobes to the adjacent samples to avoid colored ringing.
+            const V local = B::min(hi, B::max(lo, B::fmadd(edge, center - base, base)));
+            // Two four-pixel boxes put a zero at the 4:2:0 Nyquist limit.
+            // Half-pixel siting averages adjacent copies of that triangle.
+            const V pair1 = p(1) + p(N - 2);
+            const V pair2 = p(2) + p(N - 3);
+            const V pair3 = p(3) + p(N - 4);
+            const V low = N == 9
+                ? (pair1 + pair2 * splat(2.0f) + pair3 * splat(3.0f) +
+                   center * splat(4.0f)) * splat(1.0f / 16.0f)
+                : (pair1 + pair2 * splat(3.0f) + pair3 * splat(5.0f) +
+                   center * splat(14.0f)) * splat(1.0f / 32.0f);
+            V target = B::fmadd(alias, low - local, local);
+            if constexpr (N == 10) {
+                // A three-pixel box averaged over both centers gives
+                // [1, 2, 2, 1] / 6. Its zero at 1/3 cycles per pixel
+                // attenuates stripes that share a pulse's correlation.
+                const V box = B::fmadd(splat(1.0f / 6.0f), pair3 - center - center, center);
+                target = B::fmadd(boxWeight, box - target, B::fmadd(pairWeight, center - target, target));
+            }
+            B::store(out + x, B::fmadd(splat(strength), target - base, base));
+        };
+        apply(u, outU);
+        apply(v, outV);
+    }
+    return x;
+}
+
+template <int N, bool Horizontal = false>
+void adaptRow(ChromaWindow u, ChromaWindow v, float *outU, float *outV,
+              int width, float strength, PipelineMetrics *metrics) {
+    const auto start = metrics ? Clock::now() : Clock::time_point{};
+    int x = 0;
+#if LGCR_SIMD
+    x = adaptChroma<N, NativeBackend, Horizontal>(u, v, outU, outV, x, width, strength);
+#endif
+    adaptChroma<N, ScalarBackend, Horizontal>(u, v, outU, outV, x, width, strength);
+    addElapsed(metrics, Stage::DownsampleGuide, start);
+}
+
+#if LGCR_SIMD
+// Spline36 and Lanczos3 each use twelve taps at 2:1. Horizontal taps
+// alternate between two split rows. Vertical taps address the ring directly.
+// Accumulate U and V in tap order and write each result only once.
+template <bool Horizontal>
+int filterBase12(ChromaWindow u, ChromaWindow v, const float *weights,
+                 float *outU, float *outV, int width) {
+    int x = 0;
+    for (; x + kLanes <= width; x += kLanes) {
+        auto sumU = hn::Zero(df), sumV = hn::Zero(df);
+        for (int t = 0; t < 12; ++t) {
+            const auto w = hn::Set(df, weights[t]);
+            sumU = hn::MulAdd(w, hn::LoadU(df, tap<Horizontal>(u, t, x)), sumU);
+            sumV = hn::MulAdd(w, hn::LoadU(df, tap<Horizontal>(v, t, x)), sumV);
+        }
+        hn::StoreU(sumU, df, outU + x);
+        hn::StoreU(sumV, df, outV + x);
+    }
+    return x;
+}
+#endif
+
 template <typename T>
 class BaselineRing {
 public:
     BaselineRing(const SourcePlane<T> &u, const SourcePlane<T> &v,
-                 const WeightTable &horizontal, const WeightTable &vertical)
-        : u_(u), v_(v), horizontal_(horizontal), vertical_(vertical),
-          capacity_(std::max(1, vertical.sup)), tags_(capacity_, -1),
-          rowsU_(size_t(capacity_) * horizontal.n),
-          rowsV_(size_t(capacity_) * horizontal.n) {}
+                 const DownsampleData &d, PipelineMetrics *metrics)
+        : u_(u), v_(v), horizontal_(d.xWeights), vertical_(d.yWeights),
+          adaptive_(d.quality == 3 && d.strength > 0.0f ? &d : nullptr), metrics_(metrics),
+          capacity_(std::max(adaptive_ ? 10 : 1, vertical_.sup)), tags_(capacity_, -1),
+          rowsU_(size_t(capacity_) * horizontal_.n), rowsV_(rowsU_.size()),
+          split_(adaptive_ ? 4 * (size_t(horizontal_.n) + 6) : 0) {}
 
     void makeRow(int outputY, std::vector<float> &baseU,
                  std::vector<float> &baseV) {
         const int width = horizontal_.n;
-        std::fill(baseU.begin(), baseU.end(), 0.0f);
-        std::fill(baseV.begin(), baseV.end(), 0.0f);
         const float *wy = vertical_.w.data() + size_t(outputY) * vertical_.sup;
-
-        for (int tap = 0; tap < vertical_.sup; ++tap) {
+        int first = 0;
+#if LGCR_SIMD
+        if (adaptive_ && vertical_.sup == 12) {
+            // The ring holds the entire support, including clamped borders.
+            const float *u[12], *v[12];
+            for (int tap = 0; tap < 12; ++tap) {
+                const int sy = std::clamp(vertical_.start[outputY] + tap, 0, u_.h - 1);
+                const int slot = ensureRow(sy);
+                u[tap] = rowsU_.data() + size_t(slot) * width;
+                v[tap] = rowsV_.data() + size_t(slot) * width;
+            }
+            first = filterBase12<false>(u, v, wy, baseU.data(), baseV.data(), width);
+        }
+#endif
+        std::fill(baseU.begin() + first, baseU.end(), 0.0f);
+        std::fill(baseV.begin() + first, baseV.end(), 0.0f);
+        for (int tap = 0; first < width && tap < vertical_.sup; ++tap) {
             const int sy = std::clamp(vertical_.start[outputY] + tap, 0, u_.h - 1);
             const int slot = ensureRow(sy);
             const float *rowU = rowsU_.data() + size_t(slot) * width;
             const float *rowV = rowsV_.data() + size_t(slot) * width;
             const float weight = wy[tap];
-            int x = 0;
-#ifdef __AVX2__
-            const __m256 vw = _mm256_set1_ps(weight);
-            for (; x + 8 <= width; x += 8) {
-                __m256 bu = _mm256_loadu_ps(baseU.data() + x);
-                __m256 bv = _mm256_loadu_ps(baseV.data() + x);
-                bu = _mm256_fmadd_ps(vw, _mm256_loadu_ps(rowU + x), bu);
-                bv = _mm256_fmadd_ps(vw, _mm256_loadu_ps(rowV + x), bv);
-                _mm256_storeu_ps(baseU.data() + x, bu);
-                _mm256_storeu_ps(baseV.data() + x, bv);
+            int x = first;
+#if LGCR_SIMD
+            const FloatVec vw = hn::Set(df, weight);
+            for (; x + kLanes <= width; x += kLanes) {
+                FloatVec bu = hn::LoadU(df, baseU.data() + x);
+                FloatVec bv = hn::LoadU(df, baseV.data() + x);
+                bu = hn::MulAdd(vw, hn::LoadU(df, rowU + x), bu);
+                bv = hn::MulAdd(vw, hn::LoadU(df, rowV + x), bv);
+                hn::StoreU(bu, df, baseU.data() + x);
+                hn::StoreU(bv, df, baseV.data() + x);
             }
 #endif
             for (; x < width; ++x) {
@@ -167,32 +347,96 @@ public:
                 baseV[x] += weight * rowV[x];
             }
         }
+        if (adaptive_) {
+            const float *u[10], *v[10];
+            const bool half = adaptive_->shiftY == 0.0f;
+            const int center = 2 * outputY + (adaptive_->shiftY > 0.0f);
+            for (int i = 0; i < (half ? 10 : 9); ++i) {
+                const int slot = ensureRow(std::clamp(center + i - 4, 0, u_.h - 1));
+                u[i] = rowsU_.data() + size_t(slot) * width;
+                v[i] = rowsV_.data() + size_t(slot) * width;
+            }
+            (half ? adaptRow<10> : adaptRow<9>)(u, v, baseU.data(), baseV.data(),
+                                                width, adaptive_->strength, metrics_);
+        }
     }
 
 private:
+    // Splitting even and odd columns once per source row lets both axes
+    // feed the same contiguous SIMD loads. Three pairs of padding cover
+    // either phase of the 12-tap base filter, from 2*x-6 through 2*x+6.
+    using SplitRow = std::array<const float *, 13>;
+    SplitRow splitRow(const SourcePlane<T> &plane, int y, float *even) {
+        const T *src = reinterpret_cast<const T *>(plane.data + ptrdiff_t(y) * plane.stride);
+        const int width = horizontal_.n;
+        float *odd = even + width + 6;
+        for (int x = 0; x < width; ++x) {
+            even[x + 3] = float(src[2 * x]) * plane.scale + plane.offset;
+            odd[x + 3] = float(src[2 * x + 1]) * plane.scale + plane.offset;
+        }
+        for (int i = 0; i < 3; ++i) {
+            even[i] = odd[i] = even[3];
+            even[width + 3 + i] = odd[width + 3 + i] = odd[width + 2];
+        }
+        SplitRow taps;
+        for (int i = 0; i < 13; ++i)
+            taps[i] = (i % 2 ? odd : even) + i / 2;
+        return taps;
+    }
+
     int ensureRow(int sourceY) {
         const int slot = sourceY % capacity_;
         if (tags_[slot] == sourceY)
             return slot;
         tags_[slot] = sourceY;
-        float *rowU = rowsU_.data() + size_t(slot) * horizontal_.n;
-        float *rowV = rowsV_.data() + size_t(slot) * horizontal_.n;
-        for (int x = 0; x < horizontal_.n; ++x) {
+        const int width = horizontal_.n;
+        float *rowU = rowsU_.data() + size_t(slot) * width;
+        float *rowV = rowsV_.data() + size_t(slot) * width;
+        SplitRow u, v;
+        int x = 0;
+        if (adaptive_) {
+            u = splitRow(u_, sourceY, split_.data());
+            v = splitRow(v_, sourceY, split_.data() + 2 * (size_t(width) + 6));
+#if LGCR_SIMD
+            // At 2:1 all taps have one phase until the right-edge window
+            // shifts left. Reuse the split rows for contiguous SIMD reads.
+            const int first = horizontal_.start.front();
+            const int end = first + horizontal_.sup;
+            const int stop = first >= -6 && end <= 7
+                ? std::min(width, (u_.w - end) / 2 + 1) : 0;
+            if (horizontal_.sup == 12 && stop >= kLanes) {
+                x = filterBase12<true>(u.data() + (first + 6), v.data() + (first + 6),
+                                       horizontal_.w.data(), rowU, rowV, stop);
+            }
+            for (; x + kLanes <= stop; x += kLanes) {
+                FloatVec sumU = hn::Zero(df), sumV = hn::Zero(df);
+                for (int t = 0; t < horizontal_.sup; ++t) {
+                    const int i = first + t + 6;
+                    const auto weight = hn::Set(df, horizontal_.w[t]);
+                    sumU = hn::MulAdd(weight, hn::LoadU(df, u[i] + x), sumU);
+                    sumV = hn::MulAdd(weight, hn::LoadU(df, v[i] + x), sumV);
+                }
+                hn::StoreU(sumU, df, rowU + x);
+                hn::StoreU(sumV, df, rowV + x);
+            }
+#endif
+        }
+        for (; x < horizontal_.n; ++x) {
             const int start = horizontal_.start[x];
             const float *weights = horizontal_.w.data() + size_t(x) * horizontal_.sup;
-#ifdef __AVX2__
+#if LGCR_SIMD
             if (start >= 0 && start + horizontal_.sup <= u_.w) {
                 const T *urow = reinterpret_cast<const T *>(
                     u_.data + ptrdiff_t(sourceY) * u_.stride);
                 const T *vrow = reinterpret_cast<const T *>(
                     v_.data + ptrdiff_t(sourceY) * v_.stride);
-                __m256 sumU = _mm256_setzero_ps();
-                __m256 sumV = _mm256_setzero_ps();
+                FloatVec sumU = hn::Zero(df);
+                FloatVec sumV = hn::Zero(df);
                 int tap = 0;
-                for (; tap + 8 <= horizontal_.sup; tap += 8) {
-                    const __m256 vw = _mm256_loadu_ps(weights + tap);
-                    sumU = _mm256_fmadd_ps(vw, loadRaw8(urow + start + tap), sumU);
-                    sumV = _mm256_fmadd_ps(vw, loadRaw8(vrow + start + tap), sumV);
+                for (; tap + kLanes <= horizontal_.sup; tap += kLanes) {
+                    const FloatVec vw = hn::LoadU(df, weights + tap);
+                    sumU = hn::MulAdd(vw, loadRaw(urow + start + tap), sumU);
+                    sumV = hn::MulAdd(vw, loadRaw(vrow + start + tap), sumV);
                 }
                 float scalarU = NativeBackend::horizontalSum(sumU);
                 float scalarV = NativeBackend::horizontalSum(sumV);
@@ -215,6 +459,10 @@ private:
             rowU[x] = sumU;
             rowV[x] = sumV;
         }
+        if (adaptive_) {
+            (adaptive_->shiftX == 0.0f ? adaptRow<10, true> : adaptRow<9, true>)(
+                u.data() + 2, v.data() + 2, rowU, rowV, width, adaptive_->strength, metrics_);
+        }
         return slot;
     }
 
@@ -222,15 +470,11 @@ private:
     static float rawValue(uint8_t value) { return static_cast<float>(value); }
     static float rawValue(uint16_t value) { return static_cast<float>(value); }
 
-#ifdef __AVX2__
-    static __m256 loadRaw8(const float *p) { return _mm256_loadu_ps(p); }
-    static __m256 loadRaw8(const uint8_t *p) {
-        const __m128i bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(p));
-        return _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(bytes));
-    }
-    static __m256 loadRaw8(const uint16_t *p) {
-        const __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
-        return _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(words));
+#if LGCR_SIMD
+    static FloatVec loadRaw(const float *p) { return hn::LoadU(df, p); }
+    template <class Pixel> static FloatVec loadRaw(const Pixel *p) {
+        const hn::Rebind<Pixel, decltype(df)> narrow;
+        return hn::ConvertTo(df, hn::PromoteTo(di, hn::LoadU(narrow, p)));
     }
 #endif
 
@@ -238,10 +482,13 @@ private:
     const SourcePlane<T> &v_;
     const WeightTable &horizontal_;
     const WeightTable &vertical_;
+    const DownsampleData *adaptive_;
+    PipelineMetrics *metrics_;
     int capacity_ = 0;
     std::vector<int> tags_;
     std::vector<float> rowsU_;
     std::vector<float> rowsV_;
+    std::vector<float> split_;
 };
 
 struct Direction {
@@ -681,20 +928,18 @@ void processFrame(const DownsampleData &d, const VSFrame *src, VSFrame *dst,
         vsapi->getWritePtr(dst, 2), vsapi->getStride(dst, 2), maxValue
     };
 
-    BaselineRing<T> baseline(uPlane, vPlane, d.xWeights, d.yWeights);
+    BaselineRing<T> baseline(uPlane, vPlane, d, metrics);
     std::vector<float> baseU(chromaWidth), baseV(chromaWidth);
     std::vector<float> resultU(chromaWidth), resultV(chromaWidth);
 
-    if (d.strength == 0.0f || d.quality < 2) {
+    if (d.strength == 0.0f || d.quality != 2) {
+        const bool lumaGuided = d.quality < 2 && d.strength > 0.0f;
         for (int y = 0; y < chromaHeight; ++y) {
             auto start = Clock::now();
             baseline.makeRow(y, baseU, baseV);
             addElapsed(metrics, Stage::DownsampleBase, start);
 
-            if (d.strength == 0.0f) {
-                resultU = baseU;
-                resultV = baseV;
-            } else {
+            if (lumaGuided) {
                 start = Clock::now();
                 const float centerY = 2.0f * y + 0.5f + d.shiftY;
                 for (int x = 0; x < chromaWidth; ++x) {
@@ -711,8 +956,8 @@ void processFrame(const DownsampleData &d, const VSFrame *src, VSFrame *dst,
             }
 
             start = Clock::now();
-            outputU.writeRow(y, resultU);
-            outputV.writeRow(y, resultV);
+            outputU.writeRow(y, lumaGuided ? resultU : baseU);
+            outputV.writeRow(y, lumaGuided ? resultV : baseV);
             addElapsed(metrics, Stage::DownsampleOutput, start);
         }
     } else {
@@ -757,7 +1002,15 @@ void processFrame(const DownsampleData &d, const VSFrame *src, VSFrame *dst,
         metrics->tapsVisited += baseTaps;
         metrics->addWork(Stage::DownsampleBase, pixels, baseTaps);
         metrics->addWork(Stage::DownsampleOutput, pixels);
-        if (d.strength > 0.0f) {
+        if (d.quality == 3 && d.strength > 0.0f) {
+            // Adaptive passes run inside makeRow. Keep stage times exclusive.
+            auto &ns = metrics->nanoseconds;
+            ns[size_t(Stage::DownsampleBase)] -= ns[size_t(Stage::DownsampleGuide)];
+            const uint64_t taps = pixels * (2 * (d.shiftX == 0.0f ? 10 : 9) +
+                                             (d.shiftY == 0.0f ? 10 : 9));
+            metrics->addWork(Stage::DownsampleGuide, 3 * pixels, taps);
+            metrics->tapsVisited += taps;
+        } else if (d.strength > 0.0f) {
             const int diameter = 2 * (d.quality + 2) + 1;
             const int candidates = d.quality == 0 ? 1 : d.quality == 1 ? 2 : 5;
             metrics->addWork(Stage::DownsampleGuide, pixels,
@@ -848,8 +1101,8 @@ void VS_CC downsampleCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
     int err = 0;
     const int64_t quality = vsapi->mapGetIntSaturated(in, "quality", 0, &err);
     d->quality = err ? 0 : static_cast<int>(quality);
-    if (d->quality < 0 || d->quality > 2) {
-        fail("Downsample: quality must be 0, 1, or 2");
+    if (d->quality < 0 || d->quality > 3) {
+        fail("Downsample: quality must be 0, 1, 2, or 3");
         return;
     }
 
@@ -905,7 +1158,7 @@ void VS_CC downsampleCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
     const VSFilterDependency dependencies[] = { { data->node, rpGeneral } };
     vsapi->createVideoFilter(out, "Downsample", &data->viOut,
                              downsampleGetFrame, downsampleFree,
-                             fmParallelRequests, dependencies, 1, data, core);
+                             fmParallel, dependencies, 1, data, core);
 }
 
 } // namespace

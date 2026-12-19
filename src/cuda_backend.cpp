@@ -230,7 +230,9 @@ StageStatus CudaPipeline::dispatch(Stage stage, PipelineContext &context,
     }
     if (!cpuFallback)
         return StageStatus::Unsupported;
-#ifdef __AVX2__
+#if LGCR_SIMD && (defined(__aarch64__) || defined(_M_ARM64))
+    context.backend = BackendKind::NEON;
+#elif LGCR_SIMD
     context.backend = BackendKind::AVX2;
 #else
     context.backend = BackendKind::Scalar;

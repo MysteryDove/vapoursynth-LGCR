@@ -60,8 +60,8 @@ def fill420(n, f):
 
 src420 = blank420.std.ModifyFrame(blank420, fill420)
 
-guided = core.lgcr.Recon(src420, kernel="jinc", taps=3, strength=0.8).get_frame(0)
-plain = core.lgcr.Recon(src420, kernel="jinc", taps=3, strength=0.0).get_frame(0)
+guided = core.lgcr.Recon(src420, algo=2, kernel="jinc", taps=3, strength=0.8).get_frame(0)
+plain = core.lgcr.Recon(src420, algo=2, kernel="jinc", taps=3, strength=0.0).get_frame(0)
 
 Yg = np.asarray(guided[1])  # reconstructed luma is in the chroma planes
 Yp = np.asarray(plain[1])
