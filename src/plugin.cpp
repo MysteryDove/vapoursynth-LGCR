@@ -1243,14 +1243,17 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
     }
     const bool fuse = temporal && d->algo != 2 && d->trad && d->strength > 0 && d->viIn->numFrames > 1;
 #ifdef LGCR_GPU_IO
-    d->resident = vsapi->getNodeResidency(d->node) == nrGPU;
-    VSCoreInfo info{};
-    vsapi->getCoreInfo(core, &info);
-    if (d->resident && info.core < 81) {
-        fail("LGCR: external GPU frame handoff requires R81 or later");
-        return;
-    }
+    // Older hosts end their API table before getNodeResidency. They can
+    // still run either GPU backend using ordinary host frames.
+    d->resident = vsapi->getAPIVersion() >= VS_MAKE_VERSION(4, 3) &&
+                  vsapi->getNodeResidency(d->node) == nrGPU;
     if (d->resident) {
+        VSCoreInfo info{};
+        vsapi->getCoreInfo(core, &info);
+        if (info.core < 81) {
+            fail("LGCR: external GPU frame handoff requires R81 or later");
+            return;
+        }
         if ((!d->cudaV4 && !vulkan) || d->needsHostEstimate()) {
             fail("LGCR: GPU frames require backend='cuda' or 'vulkan' with adaptive or fixed BP or bp=0");
             return;
@@ -1330,17 +1333,19 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
 
 VS_EXTERNAL_API(void)
 VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI *vspapi) {
+    // The :all modifier and GPU filter flags arrived together in API 4.3.
+    // Negotiate per host so the same binary also loads on Classic and R78.
+#ifdef LGCR_GPU_IO
+    const bool gpuFrames = vspapi->getAPIVersion() >= VS_MAKE_VERSION(4, 3);
+#else
+    constexpr bool gpuFrames = false;
+#endif
+    const std::string clip = gpuFrames ? "clip:vnode:all;" : "clip:vnode;";
     vspapi->configPlugin("dev.bsflab.lgcr" LGCR_SUFFIX, "lgcr" LGCR_SUFFIX,
                          "Luma-guided chroma reconstruction with direction-aware kernels",
                          VS_MAKE_VERSION(LGCR_VERSION_MAJOR, LGCR_VERSION_MINOR),
-                         VAPOURSYNTH_API_VERSION, 0, plugin);
-    vspapi->registerFunction(
-        "Recon",
-#ifdef LGCR_GPU_IO
-        "clip:vnode:all;"
-#else
-        "clip:vnode;"
-#endif
+                         gpuFrames ? VS_MAKE_VERSION(4, 3) : VS_MAKE_VERSION(4, 0), 0, plugin);
+    const std::string recon = clip +
         "width:int:opt;height:int:opt;kernel:data:opt;taps:int:opt;algo:int:opt;"
         "b:float:opt;c:float:opt;strength:float:opt;sigma:float:opt;sratio:float:opt;"
         "sdb:float:opt;stretch:float:opt;gsigma:float:opt;rescue:float:opt;ridge:int:opt;cedge:int:opt;ar:"
@@ -1348,35 +1353,19 @@ VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI *vspapi) {
         "int:opt;"
         "area:int:opt;soft:int:opt;texture:int:opt;fallback:int:opt;abp:int:opt;bpkernel:data:opt;"
         "bpframe:int:opt;bpsoft:int:opt;bplocal:int:opt;bpbleed:int:opt;backend:data:opt;"
-        "fringe:int:opt;fringebp:int:opt",
-#ifdef LGCR_GPU_IO
-        "clip:vnode:all;",
-#else
-        "clip:vnode",
-#endif
-        lgcrCreate<false>, nullptr, plugin);
+        "fringe:int:opt;fringebp:int:opt";
+    vspapi->registerFunction("Recon", recon.c_str(), clip.c_str(), lgcrCreate<false>, nullptr, plugin);
     vspapi->registerFunction(
         "Sharpen",
         "clip:vnode;alpha:float:opt;sigma:float:opt;sratio:float:opt;"
         "gspatial:float:opt;ar:float:opt",
         "clip:vnode", sharpenCreate, nullptr, plugin);
-    vspapi->registerFunction(
-        "TRecon",
-#ifdef LGCR_GPU_IO
-        "clip:vnode:all;"
-#else
-        "clip:vnode;"
-#endif
+    const std::string temporal = clip +
         "strength:float:opt;sigma:float:opt;sratio:float:opt;sdb:float:opt;"
         "gsigma:float:opt;stretch:float:opt;ar:float:opt;ridge:int:opt;sparse:int:opt;ms:float:opt;"
         "trad:int:opt;tsearch:int:opt;tsad:float:opt;bm:int:opt;"
         "algo:int:opt;kernel:data:opt;loc:data:opt;bp:float:opt;bpkernel:data:opt;"
-        "fringe:int:opt;fringebp:int:opt;backend:data:opt",
-#ifdef LGCR_GPU_IO
-        "clip:vnode:all;",
-#else
-        "clip:vnode",
-#endif
-        lgcrCreate<true>, nullptr, plugin);
+        "fringe:int:opt;fringebp:int:opt;backend:data:opt";
+    vspapi->registerFunction("TRecon", temporal.c_str(), clip.c_str(), lgcrCreate<true>, nullptr, plugin);
     registerDownsample(plugin, vspapi);
 }

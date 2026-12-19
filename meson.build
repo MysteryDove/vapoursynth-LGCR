@@ -89,10 +89,19 @@ src = files(
     'src/temporal.cpp',
     'src/plugin.cpp',
 )
-version_parts = meson.project_version().split('.')
+plugin_version = get_option('plugin_version')
+version_parts = (plugin_version == '' ? meson.project_version() : plugin_version).split('.')
+if version_parts.length() < 2 or version_parts.length() > 3
+    error('Expected plugin_version in MAJOR.MINOR or MAJOR.MINOR.PATCH format')
+endif
+version_major = version_parts[0].to_int()
+version_minor = version_parts[1].to_int()
+if version_major < 0 or version_major > 32767 or version_minor < 0 or version_minor > 65535
+    error('VapourSynth plugin versions require major 0..32767 and minor 0..65535')
+endif
 common = [
-    '-DLGCR_VERSION_MAJOR=' + version_parts[0],
-    '-DLGCR_VERSION_MINOR=' + version_parts[1],
+    '-DLGCR_VERSION_MAJOR=' + version_major.to_string(),
+    '-DLGCR_VERSION_MINOR=' + version_minor.to_string(),
     '-D_USE_MATH_DEFINES',
 ]
 cuda = get_option('cuda')
@@ -115,29 +124,83 @@ if get_option('gpu_io')
         error('gpu_io requires -Dcuda=true or -Dvulkan=true')
     endif
     common += ['-DVS_USE_API_43', '-DLGCR_GPU_IO']
+    if not cpp.compiles('#include <VSVulkan4.h>', args: common, dependencies: vsheaders,
+                        name: 'VapourSynth GPU frame headers')
+        error('gpu_io requires VapourSynth R81 and Vulkan 1.4 headers')
+    endif
 endif
 gpu_src = []
 gpu_deps = []
 if cuda
-    if host_machine.system() != 'linux' or meson.is_cross_build()
-        error('The CUDA integration currently requires a native Linux build')
+    windows = host_machine.system() == 'windows'
+    if meson.is_cross_build() or host_machine.system() not in ['linux', 'windows']
+        error('CUDA requires a native Linux or Windows build')
+    endif
+    if windows and (cpu != 'x86_64' or cpp.get_argument_syntax() != 'msvc')
+        error('CUDA on Windows requires the x64 MSVC toolchain')
     endif
     root = get_option('toolkit_root')
-    nvcc = find_program(root / 'bin/nvcc', native: true)
+    if root == ''
+        root = run_command(find_program('python3', native: true), '-c',
+                           'import os; print(os.getenv("CUDA_PATH", ""))', check: true).stdout().strip()
+        if root == ''
+            if windows
+                error('Set CUDA_PATH or pass -Dtoolkit_root=PATH')
+            endif
+            root = '/usr/local/cuda'
+        endif
+    endif
+    nvcc = find_program(root / (windows ? 'bin/nvcc.exe' : 'bin/nvcc'), native: true)
+    cuda_libdirs = windows ? [root / 'lib/x64'] : [root / 'lib64', root / 'lib']
+    # The static runtime loads the driver on demand. CPU and Vulkan users
+    # can load the same plugin without a CUDA toolkit or NVIDIA driver.
     gpu_deps += [
-        cpp.find_library('cudart', dirs: root / 'lib64'),
-        cpp.find_library('dl'),
+        cpp.find_library('cudart_static', static: true, dirs: cuda_libdirs),
         declare_dependency(
             include_directories: include_directories(root / 'include'),
         ),
     ]
+    if windows
+        # A custom nvcc target must use the plugin's MSVC runtime too.
+        crt = get_option('b_vscrt')
+        if crt in ['from_buildtype', 'static_from_buildtype']
+            crt = (crt == 'from_buildtype' ? 'md' : 'mt') + (get_option('buildtype') == 'debug' ? 'd' : '')
+        endif
+        runtime = {'md': '/MD', 'mdd': '/MDd', 'mt': '/MT', 'mtd': '/MTd'}
+        host_flags = ['-DNOMINMAX', '-Xcompiler=/EHsc']
+        if crt in runtime
+            host_flags += ['-Xcompiler=' + runtime[crt]]
+        endif
+        cuda_obj = '.obj'
+    else
+        gpu_deps += [cpp.find_library('dl'), cpp.find_library('rt'), dependency('threads')]
+        host_flags = ['-Xcompiler=-fPIC']
+        cuda_obj = '.o'
+    endif
+    archs = get_option('gpu_arch').split(',')
+    if archs.length() == 1
+        arch_flags = ['-arch=' + archs[0]]
+    else
+        # Ship native cubins for the selected GPUs and one PTX fallback
+        # for future architectures. Release builders need no local GPU.
+        arch_flags = []
+        foreach arch : archs
+            arch = arch.strip()
+            if not arch.startswith('sm_')
+                error('Expected comma-separated CUDA targets such as sm_75,sm_86,sm_120')
+            endif
+            compute = 'compute_' + arch.substring(3)
+            arch_flags += ['-gencode=arch=' + compute + ',code=' + arch]
+        endforeach
+        arch_flags += ['-gencode=arch=' + compute + ',code=' + compute]
+    endif
     cuda_compile = [
         nvcc,
         '-O3',
         '-std=c++17',
         '--expt-relaxed-constexpr',
-        '-Xcompiler=-fPIC',
-        '-arch=' + get_option('gpu_arch'),
+        host_flags,
+        arch_flags,
         '-c',
         '@INPUT@',
         '-o',
@@ -147,7 +210,7 @@ if cuda
     gpu_src += custom_target(
         'cuda-bp',
         input: 'src/cuda_bp.cu',
-        output: 'cuda_bp.o',
+        output: 'cuda_bp' + cuda_obj,
         depend_files: files('src/cuda_bp.h', 'src/gpu_tables.h', 'src/bp_gain.h', 'src/fit.h', 'src/cuda_v4.h', 'src/cuda_v4.cuh',
                             'src/cuda_bm.cuh', 'src/fringe_common.h', 'src/fringe_direction.h',
                             'src/fringe_field.h', 'src/fringe_residual.h', 'src/cuda_moments.cuh',
@@ -304,7 +367,7 @@ if get_option('tests')
             moments_obj = custom_target(
                 'cuda-moments-test-object',
                 input: 'test/test_cuda_moments.cu',
-                output: 'test_cuda_moments.o',
+                output: 'test_cuda_moments' + cuda_obj,
                 depend_files: files('src/cuda_moments.cuh'),
                 command: cuda_compile,
             )

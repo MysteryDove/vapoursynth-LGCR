@@ -5,17 +5,22 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        default: ""
 
-env:
-  VS_TAG: R79
+permissions:
+  contents: read
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -30,16 +35,11 @@ jobs:
           make check VSINCLUDE="$VSINCLUDE" PYTHON=python -j"$(nproc)"
           make asan-check VSINCLUDE="$VSINCLUDE" PYTHON=python -j"$(nproc)"
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: lgcr-linux-x86_64
-          path: liblgcr.so
-
   vulkan:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install Vulkan tools, Mesa and VapourSynth
@@ -58,53 +58,46 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)"
           test -f "$VK_DRIVER_FILES"
           meson test -C build --print-errorlogs vulkan
-      - uses: actions/upload-artifact@v4
-        with:
-          name: lgcr-linux-vulkan-x86_64
-          path: build/liblgcr.so
 
-  neon:
-    runs-on: ubuntu-24.04-arm
+  package:
+    name: Package ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x86_64, os: ubuntu-24.04 }
+          - { target: windows-x86_64, os: windows-2022 }
+          - { target: linux-aarch64, os: ubuntu-24.04-arm }
+          - { target: macos-arm64, os: macos-15 }
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Build native AArch64 fixtures and compare against scalar
-        run: |
-          python -m pip install "meson>=1.2" ninja numpy
-          git clone --depth 1 --branch "$VS_TAG" https://github.com/vapoursynth/vapoursynth.git "$RUNNER_TEMP/vs"
-          meson setup build -Dsimd=neon -Dvsinclude="$RUNNER_TEMP/vs/include"
-          meson compile -C build
-          meson test -C build --print-errorlogs pipeline plane sparse_workset v4 v4_scalar
-          python test/compare_v4.py build/test_v4_scalar build/test_v4 --benchmark
-
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: ilammy/msvc-dev-cmd@v1
-
-      - name: Fetch Highway headers
-        run: |
-          python -m pip install "meson>=1.2"
-          meson subprojects download highway
-      - name: Fetch VapourSynth headers
-        shell: cmd
-        run: git clone --depth 1 --branch %VS_TAG% https://github.com/vapoursynth/vapoursynth.git %RUNNER_TEMP%\vs
-
-      - name: Build lgcr.dll (AVX2)
-        shell: cmd
-        run: >
-          cl /nologo /O2 /std:c++17 /arch:AVX2 /DLGCR_SIMD=1 /Isubprojects\highway-1.3.0 /EHsc /D_USE_MATH_DEFINES
-          /DLGCR_ENABLE_CUDA=0 /DLGCR_VERSION_MAJOR=2 /DLGCR_VERSION_MINOR=1
-          /I%RUNNER_TEMP%\vs\include /LD
-          src\pipeline.cpp src\cuda_backend.cpp src\workspace.cpp src\maps.cpp src\kernels.cpp
-          src\recon.cpp src\algos.cpp src\algo7.cpp src\degradation.cpp src\bm.cpp src\downsample.cpp src\temporal.cpp src\plugin.cpp
-          /Fe:lgcr.dll
-
-      - uses: actions/upload-artifact@v4
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        if: runner.os == 'Windows'
         with:
-          name: lgcr-windows-x86_64
-          path: lgcr.dll
+          arch: x64
+      - name: Install build tools and both VapourSynth hosts
+        run: |
+          python -m pip install "meson>=1.2" ninja numpy "VapourSynth==79"
+          python -m pip install --only-binary=:all: --target "${{ runner.temp }}/vs81" "VapourSynth==81"
+      - name: Install shader compiler
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends glslang-tools
+      - name: Stage Vulkan 1.4 headers and platform-specific GPU build tools
+        if: runner.os != 'macOS'
+        run: python .github/scripts/toolchain.py "${{ runner.temp }}"
+      - name: Build one plugin, audit dependencies and run CPU tests on R79 and R81
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: python .github/scripts/package.py "${{ matrix.target }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lgcr-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0

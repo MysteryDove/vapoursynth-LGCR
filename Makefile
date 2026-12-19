@@ -26,7 +26,8 @@ endif
 
 LGCR_ENABLE_CUDA ?= 0
 GPU_ARCH ?= native
-CUDA_ROOT ?= /usr/local/cuda
+CUDA_ROOT ?= $(or $(CUDA_PATH),/usr/local/cuda)
+CUDA_LDLIBS := -L$(CUDA_ROOT)/lib64 -L$(CUDA_ROOT)/lib -lcudart_static -ldl -lrt -pthread
 LGCR_VERSION_MAJOR ?= 2
 LGCR_VERSION_MINOR ?= 1
 
@@ -36,7 +37,7 @@ CPPFLAGS += -DLGCR_VERSION_MAJOR=$(LGCR_VERSION_MAJOR) \
 ifeq ($(LGCR_ENABLE_CUDA),1)
 CUDA_OBJ := src/cuda_bp.o
 CPPFLAGS += -DLGCR_ENABLE_CUDA=1 -I$(CUDA_ROOT)/include
-LDLIBS += -L$(CUDA_ROOT)/lib64 -Wl,-rpath,$(CUDA_ROOT)/lib64 -lcudart -ldl
+LDLIBS += $(CUDA_LDLIBS)
 else
 CPPFLAGS += -DLGCR_ENABLE_CUDA=0
 endif
@@ -115,8 +116,7 @@ pipeline-check: test/test_pipeline
 cuda-framework-check:
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -DLGCR_ENABLE_CUDA=1 -Isrc \
 		-I$(CUDA_ROOT)/include -o test/test_pipeline_cuda test/test_pipeline.cpp \
-		src/pipeline.cpp src/cuda_backend.cpp -L$(CUDA_ROOT)/lib64 \
-		-Wl,-rpath,$(CUDA_ROOT)/lib64 -lcudart -ldl
+		src/pipeline.cpp src/cuda_backend.cpp $(CUDA_LDLIBS)
 	./test/test_pipeline_cuda
 
 check: $(TARGET) liblgcr_scalar.so pipeline-check plane-check plane-sharing-check sparse-workset-check numerical-equivalence-check

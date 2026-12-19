@@ -1,9 +1,7 @@
 #pragma once
 
+#include "cuda_external.h"
 #include "cuda_temporal.h"
-#include <VSVulkan4.h>
-#include <cuda_runtime_api.h>
-#include <unistd.h>
 
 #include <array>
 #include <cstring>
@@ -11,12 +9,13 @@
 
 namespace lgcr {
 
-// The core already owns the exported planes. Only declare LGCR's private
-// scratch and sampling tables against the Vulkan device's VRAM budget.
+// R81 accounts for private scratch and sampling tables on every platform.
+// Windows also charges the process once per imported allocation.
 struct Reservation {
     const VSVULKANAPI *vk = nullptr;
     VSGPUMemoryReservation *token = nullptr;
     size_t declared = 0;
+    size_t imported = 0;
     bool exportSemaphores = false;
     int device = -1;
 
@@ -30,9 +29,13 @@ struct Reservation {
     // on size changes and restore the actual total after a failed allocation.
     void resize(size_t bytes) {
         if (token && declared != bytes) {
-            vk->updateGPUMemoryReservation(token, bytes);
+            vk->updateGPUMemoryReservation(token, bytes + imported);
             declared = bytes;
         }
+    }
+    void setImported(size_t bytes) {
+        imported = bytes;
+        vk->updateGPUMemoryReservation(token, declared + imported);
     }
     bool attach(const VSAPI *api, VSCore *core, size_t bytes) {
         int current;
@@ -52,7 +55,7 @@ struct Reservation {
             std::memcmp(info.deviceUUID, props.uuid.bytes, 16))
             return false;
         device = current;
-        exportSemaphores = info.semaphoreExportHandleType == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+        exportSemaphores = info.semaphoreExportHandleType == CudaExport::semaphoreType;
         declared = bytes;
         token = vk->reserveGPUMemory(core, bytes, err, sizeof(err));
         return token != nullptr;
@@ -66,12 +69,17 @@ struct Import {
     unsigned char *ptr = nullptr;
     bool inUse = false;
 
-    Import() = default;
+    Reservation &budget;
+    size_t bytes;
+    Import(Reservation &budget, size_t bytes) : budget(budget), bytes(bytes) {
+        if constexpr (VS_GPU_IMPORT_CHARGED_AGAIN) budget.setImported(budget.imported + bytes);
+    }
     Import(const Import &) = delete;
     Import &operator=(const Import &) = delete;
     ~Import() {
         if (ptr) cudaFree(ptr);
         if (memory) cudaDestroyExternalMemory(memory);
+        if constexpr (VS_GPU_IMPORT_CHARGED_AGAIN) budget.setImported(budget.imported - bytes);
     }
 };
 
@@ -93,17 +101,12 @@ class Imports {
             if (entries[i]) entries[i]->inUse = false;
     }
 
-    bool map(const VSVULKANAPI *vk, const VSFrame *frame, int plane, Surface &surface, size_t bytes) {
+    bool map(Reservation &budget, const VSFrame *frame, int plane, Surface &surface, size_t bytes) {
         VSVulkanExportedMemory m{};
         char err[256] = {};
-        if (vk->exportGPUPlane(frame, plane, &m, err, sizeof(err))) return false;
-        struct OwnedFd {
-            int fd;
-            ~OwnedFd() {
-                if (fd >= 0) close(fd);
-            }
-        } fd{int(m.handle)};
-        if (m.handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT || m.offset > m.memorySize ||
+        if (budget.vk->exportGPUPlane(frame, plane, &m, err, sizeof(err))) return false;
+        CudaExport handle(m.handle);
+        if (!handle.valid() || m.handleType != CudaExport::memoryType || m.offset > m.memorySize ||
             m.size > m.memorySize - m.offset || bytes > m.size)
             return false;
         size_t slot = limit;
@@ -129,16 +132,15 @@ class Imports {
             if (slot == limit) return false;
         }
         auto &e = entries[slot];
-        e.emplace();
+        e.emplace(budget, m.memorySize);
         cudaExternalMemoryHandleDesc h{};
-        h.type = cudaExternalMemoryHandleTypeOpaqueFd;
-        h.handle.fd = fd.fd;
+        handle.describe(h);
         h.size = m.memorySize;
         if (cudaImportExternalMemory(&e->memory, &h) != cudaSuccess) {
             e.reset();
             return false;
         }
-        fd.fd = -1; // CUDA owns the fd after successful import.
+        handle.imported();
         cudaExternalMemoryBufferDesc b{};
         b.size = m.memorySize;
         if (cudaExternalMemoryGetMappedBuffer(reinterpret_cast<void **>(&e->ptr), e->memory, &b) !=

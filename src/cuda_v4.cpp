@@ -270,8 +270,8 @@ bool reconstructCuda(const LGCRData &d, const VSFrame *src, VSFrame *dst, const 
             for (int k = 0; k < 3; ++k) {
                 j.src[k].pitch = api->getStride(src, k);
                 j.dst[k].pitch = api->getStride(dst, k);
-                if (!cache.map(vk, src, k, j.src[k], j.src[k].pitch * (k ? h : 2 * h)) ||
-                    !cache.map(vk, dst, k, j.dst[k], j.dst[k].pitch * 2 * h))
+                if (!cache.map(slot->reservation, src, k, j.src[k], j.src[k].pitch * (k ? h : 2 * h)) ||
+                    !cache.map(slot->reservation, dst, k, j.dst[k], j.dst[k].pitch * 2 * h))
                     return false;
             }
             if (directY) j.luma = reinterpret_cast<float *>(j.dst[0].data);

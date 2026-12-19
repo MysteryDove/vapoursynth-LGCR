@@ -132,7 +132,7 @@ struct CudaTemporal {
         auto map = [&](const VSFrame *frame, Surface *planes, int first) {
             for (int k = first; k < 3; ++k) {
                 planes[k].pitch = api->getStride(frame, k);
-                if (!imports.map(vk, frame, k, planes[k], planes[k].pitch * job.height)) return false;
+                if (!imports.map(reservation, frame, k, planes[k], planes[k].pitch * job.height)) return false;
             }
             return true;
         };

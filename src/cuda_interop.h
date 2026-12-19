@@ -1,10 +1,8 @@
 #pragma once
 
+#include "cuda_external.h"
 #include "cuda_temporal.h"
 #include "gpu_io.h"
-#include <VSVulkan4.h>
-#include <cuda_runtime_api.h>
-#include <unistd.h>
 
 #include <array>
 
@@ -35,19 +33,17 @@ class FrameTimeline {
         VSVulkanExportedSemaphore external{};
         char error[256]{};
         if (vk->exportGPUSemaphore(core, key, &external, error, sizeof(error))) return nullptr;
-        const int fd = static_cast<int>(external.handle);
-        if (fd < 0) return nullptr;
-        if (external.handleType == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT) {
-            cudaExternalSemaphoreHandleDesc desc{};
-            desc.type = cudaExternalSemaphoreHandleTypeTimelineSemaphoreFd;
-            desc.handle.fd = fd;
-            cudaExternalSemaphore_t semaphore = nullptr;
-            if (cudaImportExternalSemaphore(&semaphore, &desc) == cudaSuccess)
-                return semaphore; // CUDA consumed the descriptor.
+        CudaExport handle(external.handle);
+        if (!handle.valid() || external.handleType != CudaExport::semaphoreType) return nullptr;
+        cudaExternalSemaphoreHandleDesc desc{};
+        handle.describe(desc);
+        cudaExternalSemaphore_t semaphore = nullptr;
+        if (cudaImportExternalSemaphore(&semaphore, &desc) != cudaSuccess) {
             cudaGetLastError();
+            return nullptr;
         }
-        close(fd);
-        return nullptr;
+        handle.imported();
+        return semaphore;
     }
 
     void initialize(const VSVULKANAPI *api, VSCore *core, bool adaptive, bool canExport) {

@@ -23,8 +23,16 @@ Diff shows `16 × |original RGB − Algo 8|` per channel.
 ## Quick start
 
 [Download a build](https://github.com/MysteryDove/vapoursynth-LGCR/releases)
-or [build from source](#build). Put `liblgcr.so` (Linux) or `lgcr.dll` (Windows)
-in your VapourSynth autoload directory, or load it with `core.std.LoadPlugin`.
+or [build from source](#build). Put the plugin in your VapourSynth autoload
+directory or load it with `core.std.LoadPlugin`.
+
+| Platform | Plugin | Backends |
+|---|---|---|
+| Linux x64 / Windows x64 | `liblgcr.so` / `lgcr.dll` | CPU (AVX2), CUDA, Vulkan |
+| Linux ARM64 | `liblgcr.so` | CPU (NEON), Vulkan |
+| macOS Apple Silicon | `liblgcr.dylib` | CPU (NEON) |
+
+Each archive contains one plugin. The default CPU path works without GPU drivers or SDKs.
 
 ```python
 from vapoursynth import core
@@ -186,13 +194,15 @@ meson setup build -Dtests=false
 meson compile -C build
 ```
 
-Add `-Dvulkan=true` (Vulkan headers and glslang) or `-Dcuda=true` (Linux) to
-`meson setup`. Both can be enabled together. Vulkan needs a 1.2 compute device
+Add `-Dvulkan=true` (Vulkan headers and glslang) or `-Dcuda=true` (CUDA Toolkit on
+Linux or Windows x64 with MSVC) to `meson setup`. You can enable both.
+Host-frame Vulkan needs a 1.2 compute device
 with FP64, buffer device addresses, subgroup operations and 8/16-bit storage.
 Use `-Dsimd=scalar` on x86 CPUs without AVX2.
 
-Both backends detect Classic frame memory automatically. For R81 GPU clips, add
-`-Dgpu_io=true` and install Vulkan headers. Upload once with `src.std.GPUUpload()`.
+Both backends detect Classic frame memory automatically. For R81 GPU clips,
+build with `-Dgpu_io=true`, R81 and Vulkan 1.4 headers. The GPU release builds
+include this support. Upload once with `src.std.GPUUpload()`.
 Recon and TRecon stay resident with adaptive or fixed BP, or `bp=0`.
 Call `.std.GPUDownload()` when a CPU filter needs the output.
 
