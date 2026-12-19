@@ -321,24 +321,24 @@ if get_option('tests')
         py = find_program('python3')
         env = environment()
         fallback_env = environment()
-        foreach test_env : [env, fallback_env]
+        resident_env = environment()
+        foreach test_env : [env, fallback_env, resident_env]
             test_env.set('LGCR_PLUGIN', plugin.full_path())
             test_env.set('LGCR_PLUGIN_SCALAR', scalar.full_path())
             test_env.prepend('PYTHONPATH', meson.project_source_root())
             test_env.set('OPENBLAS_NUM_THREADS', '1')
-            # Python loads the plugin after libstdc++. ASan must interpose
-            # the host's allocations from process startup.
+            # Python loads C++ code lazily. ASan must see libstdc++ at
+            # startup to resolve __cxa_throw when a GPU driver is absent.
             if host_machine.system() == 'linux' and cpp.get_id() == 'gcc' and get_option(
                 'b_sanitize',
             ).contains(
                 'address',
             )
-                asan = run_command(
-                    cpp,
-                    '-print-file-name=libasan.so',
-                    check: true,
-                ).stdout().strip()
-                test_env.prepend('LD_PRELOAD', asan)
+                runtimes = []
+                foreach lib : ['libasan.so', 'libstdc++.so.6']
+                    runtimes += run_command(cpp, '-print-file-name=' + lib, check: true).stdout().strip()
+                endforeach
+                test_env.prepend('LD_PRELOAD', runtimes)
                 test_env.set('ASAN_OPTIONS', 'detect_leaks=0')
                 test_env.set('UBSAN_OPTIONS', 'halt_on_error=1')
             endif
@@ -347,14 +347,10 @@ if get_option('tests')
             test('compare_v4', py, args: files('test/compare_v4.py') + fixtures)
         endif
         if get_option('gpu_io')
-            resident_env = environment()
-            resident_env.set('LGCR_PLUGIN', plugin.full_path())
             resident_env.set('LGCR_TEST_GPU_IO', '1')
             if vulkan and cuda
                 resident_env.set('LGCR_TEST_MIXED', '1')
             endif
-            resident_env.prepend('PYTHONPATH', meson.project_source_root())
-            resident_env.set('OPENBLAS_NUM_THREADS', '1')
         endif
         if vulkan or cuda
             backends = (vulkan ? ['vulkan'] : []) + (cuda ? ['cuda'] : [])

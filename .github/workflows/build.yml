@@ -56,10 +56,10 @@ jobs:
           echo '24e972ed4f2e92ada6f64b32ff40550fda02038385656736af871ca3dcb2b867  tools.deb' | sha256sum -c -
           dpkg-deb -x tools.deb spirv
           echo "$PWD/spirv/usr/bin" >> "$GITHUB_PATH"
-      - name: Validate SPIR-V and compare software Vulkan with CPU
+      - name: Validate SPIR-V and test Vulkan and CPU fallback with sanitizers
         run: |
           VSINCLUDE="$(python -c 'import pathlib, vapoursynth; print(pathlib.Path(vapoursynth.__file__).parent / "include")')"
-          meson setup build -Dvulkan=true -Dvsinclude="$VSINCLUDE"
+          meson setup build --buildtype=debugoptimized -Db_sanitize=address,undefined -Dvulkan=true -Dvsinclude="$VSINCLUDE"
           meson compile -C build lgcr
           spirv-val --version
           for shader in build/*.spv; do
@@ -67,7 +67,7 @@ jobs:
           done
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)"
           test -f "$VK_DRIVER_FILES"
-          meson test -C build --print-errorlogs vulkan
+          meson test -C build --print-errorlogs vulkan no_gpu
 
   package:
     name: Package ${{ matrix.target }}
