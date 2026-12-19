@@ -98,9 +98,17 @@ inline double jincWindowed(double x, double taps) {
     x = std::fabs(x);
     if (x >= taps)
         return 0.0;
-    const double j = (x < 1e-8) ? 1.0
-                                : 2.0 * std::cyl_bessel_j(1.0, M_PI * x) / (M_PI * x);
-    return j * sinc(x / taps);
+    if (x < 1e-8)
+        return sinc(x / taps);
+    const double z = M_PI * x;
+#ifdef __APPLE__
+    // Apple's libc++ lacks the C++17 special functions. Darwin's libm
+    // provides the same order-one Bessel function directly.
+    const double j = ::j1(z);
+#else
+    const double j = std::cyl_bessel_j(1.0, z);
+#endif
+    return (2.0 * j / z) * sinc(x / taps);
 }
 
 inline double kernelSupport(Kernel k, double p1) {
