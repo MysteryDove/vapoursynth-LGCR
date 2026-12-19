@@ -178,6 +178,23 @@ wide = wide.std.Crop(left=22, right=8)
 for cfg in (dict(algo=8), dict(algo=8, bp=0), dict(algo=8, bpkernel="area")):
     compare(CORE.lgcr.Recon(wide, **cfg).get_frame(0), render(wide, cfg).get_frame(0))
 
+# Move the highlight across tile boundaries and then remove it. Sparse
+# smoothing and the integer fringe mask share storage. A stale tag would
+# desaturate the next frame even though its luma is completely flat.
+highlight = tip.resize.Bilinear(format=vs.YUV420P16, dither_type="none")
+background = [16384, 40000, 38000]
+flat = CORE.std.BlankClip(highlight, width=322, height=162, color=background, length=1)
+burst = []
+for left in (0, 30, 64, 126, 192, 256):
+    burst += [highlight.std.AddBorders(left=left, right=256 - left, top=62, bottom=66, color=background), flat]
+burst = CORE.std.Splice(burst)
+for gain in (0, 1):
+    cfg = dict(algo=8, bp=gain, sparse=True, stretch=2)
+    ref = CORE.lgcr.Recon(burst, **cfg)
+    actual = render(burst, cfg)
+    for n in range(len(burst)):
+        compare(ref.get_frame(n), actual.get_frame(n))
+
 # Dedicated host slots reuse guide storage for the packed integer output.
 # The fringe mask must survive both the BP and no-BP writes into that buffer.
 if not resident and not hidden:

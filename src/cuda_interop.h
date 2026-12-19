@@ -165,7 +165,7 @@ class FrameTimeline {
         if (!waitInputs(core, stream, &src, 1, async, &job)) return false;
         if (!async) return true;
         if (job.adaptive) {
-            // Waiting for the estimate also covers the Y copy and unpack.
+            // Waiting for the estimate also covers unpack.
             // No separate read signal or input publication is needed.
             job.modelOut = estimate;
             job.modelEvent = ready;
@@ -178,11 +178,11 @@ class FrameTimeline {
 
     bool publish(cudaStream_t stream, const VSFrame *src, VSFrame *dst, const V4Job &job) {
         if (!enqueueSignal(stream)) return false;
-        // The estimate was copied before reconstruction. Only frame properties
+        // The estimate may overlap reconstruction. Only frame properties
         // need to be ready on the CPU when returning the output to the core.
         if (job.adaptive && cudaEventSynchronize(ready) != cudaSuccess) return false;
         if (job.readSemaphore) publishPlanes(src, job.readValue);
-        publishPlanes(dst, value);
+        publishPlanes(dst, value, 1); // Y retains its own producer.
         return true;
     }
 

@@ -315,11 +315,22 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
     const auto frameStart = std::chrono::steady_clock::now();
 
     const VSFrame *src = nullptr;
-#ifdef LGCR_GPU_IO
+#if defined(LGCR_GPU_IO) && LGCR_ENABLE_CUDA
+    VSFrame *residentOutput = nullptr;
     if (d->resident && d->cudaV4) {
+        // R81 never takes back planes handed to a foreign reader. Share Y
+        // from the native frame before requesting CUDA's read-only copy.
+        const VSFrame *native = vsapi->getFrameFilter(n, d->node, frameCtx);
+        residentOutput = newChromaFrame(d->viOut, native, core, vsapi);
+        vsapi->freeFrame(native);
+        if (!residentOutput) {
+            vsapi->setFilterError("LGCR: GPU output allocation failed", frameCtx);
+            return nullptr;
+        }
         char message[512] = {};
         src = vsapi->getVulkanAPI()->getExportableFrameFilter(n, d->node, frameCtx, message, sizeof(message));
         if (!src) {
+            vsapi->freeFrame(residentOutput);
             vsapi->setFilterError(message[0] ? message : "LGCR: GPU frame handoff failed", frameCtx);
             return nullptr;
         }
@@ -350,14 +361,12 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
     const bool isFloat = fmt->sampleType == stFloat;
 
 #if LGCR_ENABLE_CUDA
-    // Host frames share the source Y plane. Resident frames need a separate
-    // Y plane because CUDA writes it during unpack. Only auto, fit and hard
-    // require the CPU estimator below when back-projection is enabled.
+    // Only auto, fit and hard require the CPU estimator below when BP is enabled.
     auto gpuFrame = [&](BPEstimate model) -> VSFrame * {
         VSFrame *result = nullptr;
 #ifdef LGCR_GPU_IO
-        if (d->resident)
-            result = vsapi->getVulkanAPI()->newGPUVideoFrame(&d->viOut.format, sw, sh, src, core);
+        if (residentOutput)
+            result = residentOutput;
         else
 #endif
             result = newChromaFrame(d->viOut, src, core, vsapi);

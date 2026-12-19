@@ -34,8 +34,8 @@ struct V4Job {
     const estimator::BlurFilter *bank;
     void *statistics;
     float *modelOut;
-    // With two streams, modelEvent marks the completed host copy of the
-    // estimate. The main stream records consumed after its last bank read.
+    // The front stream records modelEvent after unpack and again after
+    // copying model properties. The main stream releases the bank via consumed.
     void *modelEvent;
     void *frontStream;
     void *consumed;
@@ -48,8 +48,7 @@ struct V4Job {
 };
 // Count storage in low-resolution float planes. Round 41 planes up to 42
 // to align the FP64 estimator even when the pixel count is odd. Overlapping
-// frames need six more planes for the second input bank unless the output
-// can hold normalized Y directly.
+// frames need six more planes for the second input bank.
 constexpr int v4Planes = 42;
 constexpr int frontPlanes = 6;
 constexpr size_t statsBytes = 2u << 20;

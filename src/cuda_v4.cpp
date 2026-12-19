@@ -27,7 +27,6 @@ struct Slot {
 #ifdef LGCR_GPU_IO
     Imports imports;
     FrameTimeline timeline;
-    bool directY = false;
 #endif
     ~Slot() {
         if (stream) {
@@ -183,18 +182,10 @@ bool reconstructCuda(const LGCRData &d, const VSFrame *src, VSFrame *dst, const 
     CudaV4::Lease lease(*d.cudaV4, d.resident);
     auto *slot = &d.cudaV4->slots[lease.index];
     const bool adaptive = d.bp > 0 && d.bpKernel == BPKernel::Adaptive;
-    const bool directY =
-        d.resident && unit == sizeof(float) && api->getStride(dst, 0) == ptrdiff_t(2 * w * sizeof(float));
-    const size_t planes = v4Planes + (d.resident && adaptive && !directY ? frontPlanes : 0);
+    const size_t planes = v4Planes + (d.resident && adaptive ? frontPlanes : 0);
     const size_t scratch = planes * n * sizeof(float) + (adaptive ? (d.resident ? 2 : 1) * statsBytes : 0);
 #ifdef LGCR_GPU_IO
     if (d.resident) {
-        // Switching between pitched and contiguous float Y moves the second
-        // input bank and the estimator buffers. Drain the old layout first.
-        if (adaptive && slot->directY != directY && slot->samples.p &&
-            cudaStreamSynchronize(slot->stream) != cudaSuccess)
-            return false;
-        slot->directY = directY;
         const size_t total = std::max(scratch, slot->samples.bytes) + slot->plan.bytes;
         if (!slot->reservation.attach(api, core, total)) return false;
     }
@@ -269,12 +260,12 @@ bool reconstructCuda(const LGCRData &d, const VSFrame *src, VSFrame *dst, const 
             cache.begin(stream, d.trad > 0);
             for (int k = 0; k < 3; ++k) {
                 j.src[k].pitch = api->getStride(src, k);
-                j.dst[k].pitch = api->getStride(dst, k);
-                if (!cache.map(slot->reservation, src, k, j.src[k], j.src[k].pitch * (k ? h : 2 * h)) ||
-                    !cache.map(slot->reservation, dst, k, j.dst[k], j.dst[k].pitch * 2 * h))
+                if (!cache.map(slot->reservation, src, k, j.src[k], j.src[k].pitch * (k ? h : 2 * h)))
                     return false;
+                if (k == 0) continue; // The shared output Y stays with the core.
+                j.dst[k].pitch = api->getStride(dst, k);
+                if (!cache.map(slot->reservation, dst, k, j.dst[k], j.dst[k].pitch * 2 * h)) return false;
             }
-            if (directY) j.luma = reinterpret_cast<float *>(j.dst[0].data);
             if (!slot->timeline.begin(vk, core, slot->reservation.exportSemaphores, stream, src, j))
                 return false;
         } else

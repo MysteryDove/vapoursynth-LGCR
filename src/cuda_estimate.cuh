@@ -14,15 +14,35 @@ struct Candidate {
 struct Quality {
     int strong, weak, otherStrong, otherWeak;
     double curvature, energy;
+    __device__ void add(const Quality &q) {
+        strong += q.strong;
+        weak += q.weak;
+        otherStrong += q.otherStrong;
+        otherWeak += q.otherWeak;
+        curvature += q.curvature;
+        energy += q.energy;
+    }
 };
+// The patch reduction sums three kernel costs and their support.
+// The spectral reduction sums four squared finite differences.
+struct Sum4 {
+    double v[4];
+    __device__ void add(const Sum4 &other) {
+        for (int i = 0; i < 4; ++i) v[i] += other.v[i];
+    }
+};
+// The quality grid covers at most 96 samples per axis. The band
+// grid samples up to 128 lines per axis in each chroma plane.
+constexpr int qualityCols = 6, qualityRows = 12, bandLines = 128;
+constexpr int qualityCount = qualityCols * qualityRows * 2, bandCount = bandLines * 4;
 struct Stats {
     float model[3];
     int samples, hits;
-    double band[8];
-    Quality quality;
     Cell cells[400];
     Candidate candidates[400][21];
-    double costs[400][4];
+    Sum4 costs[400];
+    Sum4 bands[bandCount];
+    Quality quality[qualityCount];
 };
 static_assert(sizeof(Stats) <= statsBytes);
 static_assert(v4Planes * sizeof(float) % alignof(Stats) == 0);
@@ -146,8 +166,8 @@ __global__ void scores(Stats *stats) {
     constexpr unsigned warp = 0xffffffffu;
     int index = blockIdx.x, lane = threadIdx.x;
     auto &c = stats->cells[index];
-    auto *out = stats->costs[index];
-    // decide stages all four values even when this cell has no usable match.
+    auto *out = stats->costs[index].v;
+    // Rejected cells still participate in the final reduction.
     if (lane < 4) out[lane] = 0;
     if (c.energy < .0025f) return;
     const int id = min(lane, 20);
@@ -189,12 +209,22 @@ __global__ void scores(Stats *stats) {
         out[lane] = weight * fmin(2., log((cost + .0001) / (best + .0001)));
     }
 }
-__global__ void quality(int w, int h, const float *u, Stats *stats, int dx, int dy) {
+// Match the fixed reduction order of the Vulkan estimator. Each block
+// publishes one partial sum instead of contending on frame-wide atomics.
+template <class T> __device__ void sum128(T *totals, int t, T value) {
+    totals[t] = value;
+    for (int stride = 64; stride; stride >>= 1) {
+        __syncthreads();
+        if (t < stride) totals[t].add(totals[t + stride]);
+    }
+}
+
+__device__ Quality sampleQuality(int w, int h, const float *u, int dx, int dy) {
     int r = blockIdx.y * blockDim.y + threadIdx.y, y = r * dy;
     int x = (blockIdx.x * blockDim.x + threadIdx.x) * dx + 4 * (r % (dx / 4));
-    if (x + 5 >= w || y + 5 >= h) return;
+    if (x + 5 >= w || y + 5 >= h) return {};
     const float *p = u + blockIdx.z * w * h + y * w + x;
-    auto &q = stats->quality;
+    Quality q{};
     for (int shift = 0; shift < 2; ++shift) {
         float b[3][4];
         for (int j = 0; j < 4; ++j) {
@@ -216,8 +246,8 @@ __global__ void quality(int w, int h, const float *u, Stats *stats, int dx, int 
             count((s[0] - s[1]) + (s[3] - s[2]));
             count(a - 2 * d);
         }
-        atomicAdd(shift ? &q.otherStrong : &q.strong, strong);
-        atomicAdd(shift ? &q.otherWeak : &q.weak, weak);
+        (shift ? q.otherStrong : q.strong) = strong;
+        (shift ? q.otherWeak : q.weak) = weak;
     }
     double e = 0, c = 0;
     for (int j = 1; j <= 4; ++j)
@@ -227,8 +257,16 @@ __global__ void quality(int w, int h, const float *u, Stats *stats, int dx, int 
             e += a * a + b * b;
             c += lap * lap;
         }
-    atomicAdd(&q.energy, e);
-    atomicAdd(&q.curvature, c);
+    q.energy = e;
+    q.curvature = c;
+    return q;
+}
+__global__ void quality(int w, int h, const float *u, Stats *stats, int dx, int dy) {
+    __shared__ Quality totals[128];
+    const int t = threadIdx.y * blockDim.x + threadIdx.x;
+    sum128(totals, t, sampleQuality(w, h, u, dx, dy));
+    const int index = blockIdx.x + qualityCols * (blockIdx.y + qualityRows * blockIdx.z);
+    if (!t) stats->quality[index] = totals[0];
 }
 __global__ void lobes(int w, int h, const float *u, Stats *stats) {
     Grid g(w, h);
@@ -246,57 +284,62 @@ __global__ void lobes(int w, int h, const float *u, Stats *stats) {
         if (x * a + y * b < -.05f * e && r > 0) atomicAdd(&stats->hits, 1);
     }
 }
+// A block owns one sampled row or column. Keep the four difference
+// orders together and normalize each line before combining orientations.
 __global__ void band(int w, int h, const float *u, Stats *stats) {
-    int n = blockIdx.z & 1 ? h : w, count = blockIdx.z & 1 ? w : h, step = blockIdx.z & 1 ? w : 1;
-    int i = blockIdx.x * blockDim.x + threadIdx.x, j = blockIdx.y * max(1, count / 64);
-    if (j >= count || int(blockIdx.x * blockDim.x) >= n - 2) return;
-    const float *s = u + (blockIdx.z / 2) * w * h + j * (step == 1 ? w : 1) + min(i, n - 1) * step;
-    __shared__ double totals[4][4];
-    float v[8];
+    const int slot = blockIdx.y, line = blockIdx.x, t = threadIdx.x;
+    const bool vertical = slot & 1;
+    const int n = vertical ? h : w, count = vertical ? w : h, step = vertical ? w : 1;
+    const int j = line * max(1, count / 64);
+    Sum4 sum{};
+    if (j < count) {
+        const float *s = u + (slot / 2) * w * h + j * (vertical ? 1 : w);
+        for (int i = t; i < n - 2; i += 128) {
+            float v[8];
 #pragma unroll
-    for (int k = 0; k < 8; ++k)
-        v[k] = i + k < n ? s[k * step] : 0;
+            for (int k = 0; k < 8; ++k)
+                v[k] = i + k < n ? s[(i + k) * step] : 0;
 #pragma unroll
-    for (int k = 1; k <= 7; ++k) {
+            for (int k = 1; k <= 7; ++k) {
 #pragma unroll
-        for (int t = 0; t < 8 - k; ++t)
-            v[t] = v[t + 1] - v[t];
-        if (k == 2 || k == 3 || k >= 6) {
-            // One FP64 atomic per warp. All lanes, including the tail, participate.
-            double e = i + k < n ? double(v[0]) * v[0] : 0;
-            for (int offset = 16; offset; offset >>= 1)
-                e += __shfl_down_sync(0xffffffff, e, offset);
-            if (!(threadIdx.x & 31)) totals[threadIdx.x / 32][(k < 6 ? k - 2 : k - 4)] = e;
+                for (int r = 0; r < 8 - k; ++r)
+                    v[r] = v[r + 1] - v[r];
+                if ((k == 2 || k == 3 || k >= 6) && i + k < n)
+                    sum.v[k < 6 ? k - 2 : k - 4] += double(v[0]) * v[0];
+            }
         }
     }
-    __syncthreads();
-    if (threadIdx.x < 16) {
-        const int slot = threadIdx.x % 4;
-        const int order = slot + (slot < 2 ? 2 : 4);
-        const double e = totals[threadIdx.x / 4][slot];
-        if (e) atomicAdd(stats->band + order, e / (n - order));
+    __shared__ Sum4 totals[128];
+    sum128(totals, t, sum);
+    if (!t) {
+        auto &partial = stats->bands[slot * bandLines + line];
+        for (int k = 0; k < 4; ++k) {
+            const int order = k < 2 ? k + 2 : k + 4;
+            partial.v[k] = totals[0].v[k] / (n - order);
+        }
     }
 }
 __global__ void decide(Stats *s, bool frame, bool softGate) {
-    // Stage candidate scores cooperatively. Retain serial accumulation
-    // in cell order so a near-threshold model makes the same decision.
-    __shared__ double costs[400][4];
-    for (int i = threadIdx.x; i < 400; i += blockDim.x)
-        for (int k = 0; k < 4; ++k)
-            costs[i][k] = s->costs[i][k];
-    __syncthreads();
-    if (threadIdx.x) return;
-    double cost[3] = {}, support = 0;
-    for (int i = 0; i < 400; ++i)
-        if (costs[i][3] > 0) {
-            support += costs[i][3];
-            for (int k = 0; k < 3; ++k)
-                cost[k] += costs[i][k];
-        }
+    const int tid = threadIdx.x;
+    __shared__ Sum4 costs[128], bands[128];
+    __shared__ Quality quality[128];
+    Sum4 cellSum{}, bandSum{};
+    Quality qualitySum{};
+    for (int i = tid; i < 400; i += 128) cellSum.add(s->costs[i]);
+    if (frame || softGate)
+        for (int i = tid; i < qualityCount; i += 128) qualitySum.add(s->quality[i]);
+    if (softGate)
+        for (int i = tid; i < bandCount; i += 128) bandSum.add(s->bands[i]);
+    sum128(costs, tid, cellSum);
+    sum128(quality, tid, qualitySum);
+    sum128(bands, tid, bandSum);
+    if (tid) return;
+    const auto &q = quality[0];
+    const auto *cost = costs[0].v;
+    const double support = cost[3];
     if (support <= 0) return;
     float l = (cost[0] - cost[1]) / support, t = (cost[0] - cost[2]) / support;
     auto sat = [](float x) { return clip(x, 0, 1); };
-    auto &q = s->quality;
     double rough = q.curvature / (q.energy + 1e-10);
     float gain = fmin(1., support / 2) * (.92f + .08f * sat(fmaxf(fabsf(l), t) / .035f));
     if (frame) {
@@ -312,7 +355,8 @@ __global__ void decide(Stats *s, bool frame, bool softGate) {
     tri *= 1 - lobe;
     if (softGate) {
         float risk = sat((1.1f - float(rough)) / .30f) * sat((l + .075f) / .04f);
-        double mid = s->band[3] / (s->band[2] + 1e-12), tail = s->band[7] / (s->band[6] + 1e-12);
+        const auto *energy = bands[0].v;
+        double mid = energy[1] / (energy[0] + 1e-12), tail = energy[3] / (energy[2] + 1e-12);
         if (risk > 0 && lanc < .68f && mid >= .65 && mid <= 1.9)
             risk *= sat((.65 + mid * (2.26 - .47 * mid) + .085 - tail) / .06);
         lanc += risk * fmaxf(0, .68f - lanc);
@@ -334,10 +378,9 @@ bool estimate(V4Job j, const float *d, cudaStream_t stream) {
     scores<<<400, 32, 0, stream>>>(s);
     int dx = 4 * std::max(1, w / 192), dy = 4 * std::max(1, h / 192);
     if (j.frameGate || j.softGate)
-        quality<<<dim3((w / dx + 16) / 16, (h / dy + 8) / 8, 2), dim3(16, 8), 0, stream>>>(w, h, u, s, dx,
-                                                                                           dy);
+        quality<<<dim3(qualityCols, qualityRows, 2), dim3(16, 8), 0, stream>>>(w, h, u, s, dx, dy);
     lobes<<<dim3((w + 31) / 32, (h + 7) / 8, 2), dim3(32, 8), 0, stream>>>(w, h, u, s);
-    if (j.softGate) band<<<dim3((std::max(w, h) + 127) / 128, 128, 4), 128, 0, stream>>>(w, h, u, s);
+    if (j.softGate) band<<<dim3(bandLines, 4), 128, 0, stream>>>(w, h, u, s);
     decide<<<1, 128, 0, stream>>>(s, j.frameGate, j.softGate);
     return cudaGetLastError() == cudaSuccess;
 }

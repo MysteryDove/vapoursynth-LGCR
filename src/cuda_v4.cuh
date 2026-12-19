@@ -41,10 +41,6 @@ template <class T> __global__ void unpack(V4Job j, float *d, float peak, float s
             const int col = 2 * x0 + lane + i * 32;
             if (col < 2 * w) {
                 const T raw = src[col];
-                if (j.dst[0].data && j.dst[0].data != reinterpret_cast<unsigned char *>(j.luma)) {
-                    auto *dst = reinterpret_cast<T *>(j.dst[0].data + r * j.dst[0].pitch);
-                    dst[col] = raw;
-                }
                 j.luma[r * 2 * w + col] = sizeof(T) == 4 ? float(raw) : normalize(float(raw));
             }
         }
@@ -114,23 +110,49 @@ template <int Count> __device__ __forceinline__ float guideTail(float head, cons
         exact += double(w[i]) * x[i];
     return float(exact);
 }
+
+// The 2:1 phase repeats throughout interior tiles. Each warp advances
+// four rows spaced eight outputs (16 input rows) apart. Reuse each
+// weight across all four rows and keep tap order within each row to
+// avoid rounding changes that could switch the winning regression model.
+__device__ __forceinline__ void verticalGuide(int w, int h, int x, int y0, int first,
+                                              const ReduceRow *plan, const float tile[][32], float *dst) {
+    const int lane = threadIdx.x, y = y0 + int(threadIdx.y);
+    if (y0 >= 8 && y0 + 40 <= h) {
+        const auto &a = plan[y0];
+        const int r = a.start - first + 2 * int(threadIdx.y);
+        float sums[4] = {};
+#pragma unroll 4
+        for (int i = 0; i < a.taps; ++i) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+                sums[k] = fmaf(a.weight[i], tile[r + 16 * k + i][lane], sums[k]);
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+            dst[(y + 8 * k) * w + x] = sums[k];
+        return;
+    }
+    // Border stencils may be shifted or renormalized independently.
+#pragma unroll 1
+    for (int row = y; row < min(h, y0 + 32); row += 8) {
+        const auto &a = plan[row];
+        float sum = 0;
+#pragma unroll 1
+        for (int i = 0; i < a.taps; ++i)
+            sum = fmaf(a.weight[i], tile[a.start - first + i][lane], sum);
+        dst[row * w + x] = sum;
+    }
+}
+
 // One CTA produces 32 x 32 guide pixels. Horizontal outputs live only in
 // this tile. The clamped starts of consecutive vertical windows advance
 // by at most two input rows, and the widest softened filter has 18 taps.
 template <int X>
-__global__ void reduceGuideTile(int w, int h, const ReduceRow *__restrict__ plan,
-                                const float *__restrict__ src, float *__restrict__ dst,
-                                const unsigned *active) {
-    constexpr int rows = 32;
-    __shared__ float filtered[2 * (rows - 1) + 18][32];
-    const int lane = threadIdx.x, x = int(blockIdx.x) * 32 + lane;
-    const int y0 = int(blockIdx.y) * rows, end = min(h, y0 + rows);
-    if (active && !active[blockIdx.y * gridDim.x + blockIdx.x]) {
-        if (x < w)
-            for (int y = y0 + threadIdx.y; y < end; y += 8)
-                dst[y * w + x] = 0;
-        return;
-    }
+__device__ __forceinline__ void reduceGuideTile(float filtered[][32], int w, int h, int x, int y0,
+                                                const ReduceRow *__restrict__ plan,
+                                                const float *__restrict__ src, float *__restrict__ dst) {
+    const int lane = threadIdx.x, end = min(h, y0 + 32);
     const auto *vertical = plan + w;
     const int first = vertical[y0].start;
     const int last = vertical[end - 1].start + vertical[end - 1].taps;
@@ -141,7 +163,9 @@ __global__ void reduceGuideTile(int w, int h, const ReduceRow *__restrict__ plan
         // it to multiple rows, including any halo needed by this tile.
         const bool interior = left >= 0 && left + X <= width;
         // Away from the image edges all 2:1 centers have the same phase.
-        const auto &center = plan[(X >= 12 && interior && w >= 16) ? w / 2 : x];
+        // Cubic windows that end exactly at the right border may have
+        // been shifted inward to fit. Keep their individual weights.
+        const auto &center = plan[(left >= 0 && left + X < width && w >= 16) ? w / 2 : x];
         float weights[X];
 #pragma unroll
         for (int i = 0; i < X; ++i)
@@ -182,22 +206,7 @@ __global__ void reduceGuideTile(int w, int h, const ReduceRow *__restrict__ plan
     }
     __syncthreads();
     if (x >= w) return;
-#pragma unroll 1
-    for (int y = y0 + threadIdx.y; y < end; y += 8) {
-        const auto &a = vertical[y];
-        float sum = 0;
-        if constexpr (X >= 12) {
-            constexpr int taps = X == 18 ? 18 : 13;
-#pragma unroll
-            for (int i = 0; i < taps; ++i)
-                if (X == 18 || i < 12 || a.taps == 13)
-                    sum = fmaf(a.weight[i], filtered[a.start - first + i][lane], sum);
-        } else {
-            for (int i = 0; i < a.taps; ++i)
-                sum = fmaf(a.weight[i], filtered[a.start - first + i][lane], sum);
-        }
-        dst[y * w + x] = sum;
-    }
+    verticalGuide(w, h, x, y0, first, vertical, filtered, dst);
 }
 // Every nonzero normalized integer sample has magnitude >= 2^-16.
 // On [2^-16,8] and its signed reflection the floats lie on a 2^-39
@@ -213,18 +222,11 @@ __device__ bool guideGrid(float x) {
     return a <= 8.f && (a == 0.f || a >= 0x1p-16f);
 }
 template <bool Centered>
-__global__ void guidePair(int w, int h, const ReduceRow *__restrict__ plan, const float *__restrict__ src,
-                          float *__restrict__ dst, const unsigned *active) {
-    constexpr int rows = 32;
-    __shared__ float area[2 * rows + 2][32], linear[2 * rows + 2][32];
-    const int lane = threadIdx.x, x = int(blockIdx.x) * 32 + lane;
-    const int y0 = int(blockIdx.y) * rows, end = min(h, y0 + rows);
-    if (active && !active[blockIdx.y * gridDim.x + blockIdx.x]) {
-        if (x < w)
-            for (int y = y0 + threadIdx.y; y < end; y += 8)
-                dst[y * w + x] = dst[w * h + y * w + x] = 0;
-        return;
-    }
+__device__ __forceinline__ void guidePair(float area[][32], int w, int h, int x, int y0,
+                                          const ReduceRow *__restrict__ plan,
+                                          const float *__restrict__ src, float *__restrict__ dst) {
+    const int lane = threadIdx.x, end = min(h, y0 + 32);
+    auto *linear = area + 66;
     const auto *ay = plan + w, *by = ay + w + h;
     const int first = min(ay[y0].start, by[y0].start);
     const int last = max(ay[end - 1].start + ay[end - 1].taps, by[end - 1].start + 4);
@@ -265,20 +267,44 @@ __global__ void guidePair(int w, int h, const ReduceRow *__restrict__ plan, cons
     }
     __syncthreads();
     if (x >= w) return;
-#pragma unroll 1
-    for (int y = y0 + threadIdx.y; y < end; y += 8) {
-        const auto &a = ay[y], &b = by[y];
-        float u = 0, v = 0;
-#pragma unroll
-        for (int i = 0; i < 3; ++i)
-            if (i < a.taps) u = fmaf(a.weight[i], area[a.start - first + i][lane], u);
-#pragma unroll
-        for (int i = 0; i < 4; ++i)
-            v = fmaf(b.weight[i], linear[b.start - first + i][lane], v);
-        dst[y * w + x] = u;
-        dst[w * h + y * w + x] = v;
-    }
+    verticalGuide(w, h, x, y0, first, ay, area, dst);
+    verticalGuide(w, h, x, y0, first, by, linear, dst + w * h);
 }
+
+// Launch the four blocks of each 32x32 tile together. They read overlapping
+// luma spans and can reuse the same cache lines. The first block produces
+// both short guides, the other three each apply one longer filter.
+template <bool Centered>
+__global__ void buildGuides(int w, int h, const ReduceRow *plan, const float *src, float *dst,
+                            const unsigned *active) {
+    // Two short stencils need 66 rows each. A long one needs at most 80.
+    __shared__ float tile[2 * 66][32];
+    const int column = int(blockIdx.x) / 4, k = int(blockIdx.x) % 4 + 1;
+    const int x = column * 32 + threadIdx.x, y0 = int(blockIdx.y) * 32;
+    if (active && !active[blockIdx.y * (gridDim.x / 4) + column]) {
+        // Neighboring blocks may prefetch these values as halo samples.
+        if (x < w) {
+            for (int y = y0 + threadIdx.y; y < min(h, y0 + 32); y += 8) {
+                dst[(k * h + y) * w + x] = 0;
+                if (k == 1) dst[y * w + x] = 0;
+            }
+        }
+        return;
+    }
+    if (k == 1) {
+        guidePair<Centered>(tile, w, h, x, y0, plan, src, dst);
+        return;
+    }
+    plan += k * (w + h);
+    dst += k * w * h;
+    if (k == 2)
+        reduceGuideTile<8>(tile, w, h, x, y0, plan, src, dst);
+    else if (k == 3)
+        reduceGuideTile<Centered ? 12 : 13>(tile, w, h, x, y0, plan, src, dst);
+    else
+        reduceGuideTile<18>(tile, w, h, x, y0, plan, src, dst);
+}
+
 __device__ float2 sobel(const float *s, int w, int h, int x, int y) {
     x = bound(x, w);
     y = bound(y, h);
@@ -622,10 +648,25 @@ regress(V4Job j, float *d) {
     for (int k = 0; k < 5; ++k)
         t[(31 + k) * n] = coeff[k];
 }
+
+// A radius-14 dilation covers 29 consecutive pixels per axis. Probe the
+// ends and midpoint of each tile plus an eight-pixel halo (tangent,
+// bilinear lookup, smoothing and rounding). The largest gap is 24.
+// Each warp sees the same result for a 32x32 spline tile. A smoothing
+// warp needs only two rows of probes for its 30x8 strip.
+template <int Height>
+__device__ bool needsDetail(const float *mask, int w, int h, int x0, int y0) {
+    const int lane = threadIdx.x;
+    const int x = bound(x0 - 8 + 24 * (lane & 3), w);
+    const int y = bound(y0 - 8 + 24 * (lane >> 2), h);
+    const bool probe = lane < (Height == 8 ? 8 : 12) && (lane & 3) < 3;
+    return __any_sync(0xffffffffu, probe && activeAt(mask, w, x, y));
+}
+
 // Each warp expands one row. A 32-pixel span of a 2x expansion can
 // move the six-tap window by at most 16 places. Load its union once,
 // including the three-guide median for the detail plane.
-template <bool Detail> __global__ void splineTile(V4Job j, float *d, const unsigned *active) {
+template <bool Detail> __global__ void splineTile(V4Job j, float *d, bool sparse) {
     constexpr int span = 16 + 6;
     __shared__ float value[span][32], low[span][32], high[span][32];
     const int w = j.bp.width, h = j.bp.height, n = w * h, W = 2 * w;
@@ -634,8 +675,7 @@ template <bool Detail> __global__ void splineTile(V4Job j, float *d, const unsig
     // the same six source rows. Bottom siting pairs even with odd.
     const int y0 = int(blockIdx.y) * 32 - int(j.bp.sy <= 0);
     if constexpr (Detail) {
-        const int i = min(int(blockIdx.y) / 2, (h - 1) / 32) * ((w + 31) / 32) + int(blockIdx.x) / 2;
-        if (active && !active[i]) {
+        if (sparse && !needsDetail<32>(d + 11 * n, W, 2 * h, x0, y0)) {
             for (int r = y0 + threadIdx.y; r < y0 + 32; r += 8)
                 if (x < W && unsigned(r) < unsigned(2 * h)) d[23 * n + r * W + x] = 0;
             return;
@@ -800,10 +840,18 @@ template <bool Detail> __global__ void splineTile(V4Job j, float *d, const unsig
 }
 // Slide the three horizontally filtered rows in registers. Each warp
 // owns 30 columns plus one source lane of halo on either side.
-__global__ void smoothDetail(int w, int h, const float *__restrict__ s, float *__restrict__ dst) {
+__global__ void smoothDetail(int w, int h, const float *__restrict__ s, float *__restrict__ dst,
+                             const float *mask, bool clear) {
     const int lane = threadIdx.x, x = int(blockIdx.x) * 30 + lane - 1;
     const int y0 = (blockIdx.y * 8 + threadIdx.y) * 8;
     if (y0 >= h) return;
+    if (mask && !needsDetail<8>(mask, w, h, int(blockIdx.x) * 30, y0)) {
+        // Integer fringe detection reuses every output word as an atomic tag.
+        if (clear && lane && lane < 31 && x < w)
+            for (int i = y0; i < min(y0 + 8, h); ++i)
+                dst[i * w + x] = 0;
+        return;
+    }
     const int cx = bound(x, w);
     auto horizontal = [&](int y) {
         const float mid = s[bound(y, h) * w + cx];
@@ -1086,15 +1134,15 @@ bool launchV4(void *native, V4Job j, float *d) {
     auto grid = [](int x, int y, int z = 1) { return dim3((x + 31) / 32, (y + 7) / 8, z); };
     auto front = j.frontStream ? static_cast<cudaStream_t>(j.frontStream) : s;
     // Storage in units of w*h floats. Bank 0 always reads UV at 8..9.
-    // With direct Y, bank 1 uses 13..14. Otherwise bank 0 uses 13..16
-    // for Y, and bank 1 uses 41..42 for UV followed by 43..46 for Y.
+    // Bank 0 uses 13..16 for Y. Bank 1 uses 41..42 for UV followed
+    // by 43..46 for Y. Only the resident pipeline can use both banks.
     // HR output 0..7 and activity 10 live until BP. Mask 11..12 becomes
     // residuals. Guides 17..21 and tile flags 22 remain live through detail.
     // Seed bits, then temporary detail, reuse 23..26 before affine 23..30,
     // competing model 31..35 and mutual 36. Smoothed detail uses 37..40.
-    const int uv = j.inputBank ? (j.luma ? 13 : 41) : 8;
+    const int uv = j.inputBank ? 41 : 8;
     j.inputs = d + (uv - 8) * n;
-    if (!j.luma) j.luma = d + (j.inputBank ? 43 : 13) * n;
+    j.luma = d + (j.inputBank ? 43 : 13) * n;
     if (j.inputBank) j.statistics = static_cast<unsigned char *>(j.statistics) + statsBytes;
     auto *model = static_cast<float *>(j.statistics);
     auto dispatch = [&](auto func) {
@@ -1110,25 +1158,29 @@ bool launchV4(void *native, V4Job j, float *d) {
         dispatch([&](auto type) {
             unpack<decltype(type)><<<grid(w, h), block, 0, front>>>(j, j.inputs, peak, 1.f / peak);
         });
-    // The input is no longer read once conversion and the Y copy finish.
+    // The exported planes are no longer read after unpack.
     if (j.readSemaphore) {
         auto sem = static_cast<cudaExternalSemaphore_t>(j.readSemaphore);
         cudaExternalSemaphoreSignalParams signal{};
         signal.params.fence.value = j.readValue;
         if (cudaSignalExternalSemaphoresAsync(&sem, &signal, 1, s) != cudaSuccess) return false;
     }
+
+    // Spatial reconstruction only needs the unpacked bank. A stream wait
+    // captures the current event record, so we can reuse the same event
+    // below to publish the model while the spatial kernels read YUV.
+    auto ready = static_cast<cudaEvent_t>(j.modelEvent);
+    if (j.frontStream &&
+        (cudaEventRecord(ready, front) != cudaSuccess || cudaStreamWaitEvent(s, ready) != cudaSuccess))
+        return false;
     if (j.adaptive && !blind::estimate(j, j.inputs, front)) return false;
     if (j.modelEvent && j.adaptive) {
         if (cudaMemcpyAsync(j.modelOut, j.statistics, 3 * sizeof(float), cudaMemcpyDeviceToHost, front) !=
                 cudaSuccess ||
-            cudaEventRecord(static_cast<cudaEvent_t>(j.modelEvent), front) != cudaSuccess)
+            cudaEventRecord(ready, front) != cudaSuccess)
             return false;
     }
-    if (j.frontStream && cudaStreamWaitEvent(s, static_cast<cudaEvent_t>(j.modelEvent)) != cudaSuccess)
-        return false;
-    // All six supported sitings use left or centered chroma horizontally.
-    // Compute both short guides from the same luma samples. The soft
-    // kernels add five taps at each end of a 2, 3 or 8 tap aperture.
+
     const dim3 downGrid((w + 31) / 32, (h + 31) / 32);
     if (j.sparse) {
         tensor<<<dim3((W + 223) / 224, (H + seedRows - 1) / seedRows), block, 0, s>>>(j, d);
@@ -1140,24 +1192,17 @@ bool launchV4(void *native, V4Job j, float *d) {
                        ? reinterpret_cast<unsigned *>(d + 22 * n)
                        : nullptr;
     if (active) markTiles<<<downGrid, 32, 0, s>>>(W, H, reinterpret_cast<unsigned *>(d + 11 * n), active);
-    auto guide = [&](int k, auto taps) {
-        reduceGuideTile<decltype(taps)::value>
-            <<<downGrid, block, 0, s>>>(w, h, j.down + k * (w + h), j.luma, d + (17 + k) * n, active);
-    };
-    if (j.bp.sx == 0) {
-        guidePair<true><<<downGrid, block, 0, s>>>(w, h, j.down, j.luma, d + 17 * n, active);
-        guide(3, std::integral_constant<int, 12>{});
-    } else {
-        guidePair<false><<<downGrid, block, 0, s>>>(w, h, j.down, j.luma, d + 17 * n, active);
-        guide(3, std::integral_constant<int, 13>{});
-    }
-    guide(2, std::integral_constant<int, 8>{});
-    guide(4, std::integral_constant<int, 18>{});
+    const dim3 guides(4 * downGrid.x, downGrid.y);
+    if (j.bp.sx == 0)
+        buildGuides<true><<<guides, block, 0, s>>>(w, h, j.down, j.luma, d + 17 * n, active);
+    else
+        buildGuides<false><<<guides, block, 0, s>>>(w, h, j.down, j.luma, d + 17 * n, active);
     dim3 tiles((W + 31) / 32, (H + 31 + int(j.bp.sy <= 0)) / 32, 2);
-    splineTile<false><<<tiles, block, 0, s>>>(j, d, active);
+    splineTile<false><<<tiles, block, 0, s>>>(j, d, active != nullptr);
     tiles.z = 1;
-    splineTile<true><<<tiles, block, 0, s>>>(j, d, active);
-    smoothDetail<<<dim3((W + 29) / 30, (H + 63) / 64), block, 0, s>>>(W, H, d + 23 * n, d + 37 * n);
+    splineTile<true><<<tiles, block, 0, s>>>(j, d, active != nullptr);
+    smoothDetail<<<dim3((W + 29) / 30, (H + 63) / 64), block, 0, s>>>(
+        W, H, d + 23 * n, d + 37 * n, active ? d + 11 * n : nullptr, j.bits != 32 && (j.fringe || j.fringeBP));
     if (j.ms > 0) mutual<<<grid(w, h), block, 0, s>>>(w, h, d, d + 36 * n, j.sparse, j.inputs);
     regress<<<dim3((w + 27) / 28, (h + 3) / 4), dim3(32, 4), 0, s>>>(j, d);
     if (cudaMemsetAsync(d + 10 * n, 0, n * sizeof(float), s) != cudaSuccess) return false;
@@ -1185,6 +1230,9 @@ bool launchV4(void *native, V4Job j, float *d) {
                               W, W, W, w, w, j.bp.sx, j.bp.sy};
         markFringe<<<grid(W, H), block, 0, s>>>(view, mask, marked, blocks);
     }
+
+    // BP is the first consumer of the model. Join before releasing the bank.
+    if (j.frontStream && cudaStreamWaitEvent(s, ready) != cudaSuccess) return false;
     if (project) {
         residual<<<dim3((w + strip - 1) / strip, h), strip, 0, s>>>(j.bp, d, d + 11 * n, d + 12 * n, model,
                                                                     j.inputs + 8 * n);

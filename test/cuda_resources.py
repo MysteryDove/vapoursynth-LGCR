@@ -23,7 +23,7 @@ from pathlib import Path
 THREADS = {
     'selectCells': 128, 'candidates': 224, 'scores': 32, 'quality': 128,
     'lobes': 256, 'band': 128, 'decide': 128, 'pack': 256, 'unpack': 256,
-    'markTiles': 32, 'reduceGuideTile': 256, 'guidePair': 256, 'splineTile': 256,
+    'markTiles': 32, 'buildGuides': 256, 'splineTile': 256,
     'smoothDetail': 256, 'tensor': 256, 'dilateMask': 256, 'dilate': 256,
     'markFringe': 256, 'finishFringe': 128,
     'transferBeforeBM': 256, 'refineAfterBM': 256, 'bm::gather': 128,
