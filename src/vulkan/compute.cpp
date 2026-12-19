@@ -128,7 +128,9 @@ void Workspace::reconstruct(Submission &sub, const LGCRData &d, const Plan &plan
         run("spatial_dilate", groups(W, 1024), groups(H, 8));
         sub.barrier();
     }
-    run("spatial_guide", groups(w, 32), groups(h, 32), 5);
+    // Specialize away the software rounding path on hardware GPUs.
+    const bool software = dev.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+    sub.dispatch("spatial_guide", &pc, sizeof(pc), groups(w, 32), groups(h, 32), 5, 0, software ? 1 : -1);
     sub.barrier();
     run("spatial_spline", groups(W, 32), groups(H, 32), 3);
     if (d.ms > 0) run("spatial_mutual", groups(w, 32), groups(h, 8));

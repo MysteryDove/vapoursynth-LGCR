@@ -15,6 +15,14 @@ float source(int channel, int p, int n) {
     return middle(pc.d.v[17 * n + p], pc.d.v[18 * n + p], pc.d.v[19 * n + p]);
 }
 
+// Cache the six taps before the row loop. Copying the whole ExpandRow
+// with glslang 15 can put the buffer's ArrayStride on a local variable.
+float[6] splineWeights(int axis) {
+    float w[6];
+    [[unroll]] for (int i = 0; i < 6; ++i) w[i] = pc.up.v[axis].weight[i];
+    return w;
+}
+
 void main() {
     int width = 2 * pc.w;
     int height = 2 * pc.h;
@@ -43,16 +51,16 @@ void main() {
         // Both legal horizontal sitings repeat every other output pixel.
         // Keep distinct descriptors where a border truncates the support.
         int ax = x0 >= 8 && x0 + 40 <= width ? x0 + (lane & 1) : x;
-        ExpandRow tapsX = pc.up.v[ax];
-        int mask = tapsX.mask;
-        scaleX = tapsX.sum;
+        float tapsX[6] = splineWeights(ax);
+        int mask = pc.up.v[ax].mask;
+        scaleX = pc.up.v[ax].sum;
         for (int r = localY; r < 22; r += 8) {
             precise float sum = 0;
             float lo = 1e30, hi = -1e30;
             [[unroll]] for (int i = 0; i < 6; ++i) {
                 if ((mask & (1 << i)) == 0) continue;
                 float v = inputTile[22 * r + offset + i];
-                sum = fma(v, tapsX.weight[i], sum);
+                sum = fma(v, tapsX[i], sum);
                 lo = min(lo, v);
                 hi = max(hi, v);
             }
@@ -67,19 +75,20 @@ void main() {
     // three-sample window and keep all four FMA chains in tap order.
     if (pc.sy == 0 && y0 >= 8 && y0 + 40 <= height) {
         int ay = width + y0;
-        ExpandRow first = pc.up.v[ay], second = pc.up.v[ay + 1];
+        float first[6] = splineWeights(ay);
+        float second[6] = splineWeights(ay + 1);
         int r = 64 * localY + lane;
         precise vec4 sums = vec4(0);
         vec3 lo = vec3(1e30), hi = vec3(-1e30);
         [[unroll]] for (int i = 0; i < 6; ++i) {
             int p = r + i * 32;
             vec3 v = vec3(value[p], value[p + 32], value[p + 64]);
-            vec2 w = vec2(first.weight[i], second.weight[i]);
+            vec2 w = vec2(first[i], second[i]);
             sums = fma(v.xyyz, w.xyxy, sums);
             lo = min(lo, vec3(low[p], low[p + 32], low[p + 64]));
             hi = max(hi, vec3(high[p], high[p + 32], high[p + 64]));
         }
-        vec2 weights = vec2(first.sum, second.sum) * scaleX;
+        vec2 weights = vec2(pc.up.v[ay].sum, pc.up.v[ay + 1].sum) * scaleX;
         sums /= weights.xyxy;
         if (limit) sums = clamp(sums, lo.xyyz - pc.margin, hi.xyyz + pc.margin);
         int p = (y0 + 4 * localY) * width + x;
@@ -92,19 +101,19 @@ void main() {
     }
     for (int y = y0 + localY; y < min(y0 + 32, height); y += 8) {
         int ay = width + y;
-        ExpandRow tapsY = pc.up.v[ay];
-        int start = tapsY.start - top;
-        int mask = tapsY.mask;
+        float tapsY[6] = splineWeights(ay);
+        int start = pc.up.v[ay].start - top;
+        int mask = pc.up.v[ay].mask;
         precise float sum = 0;
         float lo = 1e30, hi = -1e30;
         [[unroll]] for (int i = 0; i < 6; ++i) {
             if ((mask & (1 << i)) == 0) continue;
             int p = (start + i) * 32 + lane;
-            sum = fma(value[p], tapsY.weight[i], sum);
+            sum = fma(value[p], tapsY[i], sum);
             lo = min(lo, low[p]);
             hi = max(hi, high[p]);
         }
-        sum /= tapsY.sum * scaleX;
+        sum /= pc.up.v[ay].sum * scaleX;
         if (limit) sum = clamp(sum, lo - pc.margin, hi + pc.margin);
         int p = y * width + x;
         if (channel < 2) pc.d.v[channel * 4 * n + p] = sum;

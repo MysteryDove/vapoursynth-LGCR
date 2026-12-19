@@ -3,6 +3,20 @@
 #include "spatial.glsl"
 
 layout(local_size_x = 32, local_size_y = 8) in;
+layout(constant_id = 1) const bool wideFma = false;
+
+// Some software drivers round an FP32 product before the add. A one-ULP
+// guide difference can switch the fit between Area and the stricter
+// Triangle gate. Round once per tap on those devices, as on a native FMA.
+vec4 guideFma(vec4 a, vec4 b, vec4 c) {
+    if (wideFma) return vec4(fma(dvec4(a), dvec4(b), dvec4(c)));
+    return fma(a, b, c);
+}
+
+float guideFma(float a, float b, float c) {
+    if (wideFma) return float(fma(double(a), double(b), double(c)));
+    return fma(a, b, c);
+}
 
 // Sliding by two rows between adjacent LR centers gives a maximum of
 // 2*(32-1)+18 input rows. The temporary horizontal image stays on chip.
@@ -28,8 +42,8 @@ void longFilter(int axis, int start, int taps, int first, int last, int lane, in
         precise vec4 a = samples4(p) * w0;
         precise vec4 b = samples4(p + 4) * w1;
         if (taps == 18) {
-            a = fma(samples4(p + 8), w2, a);
-            b = fma(samples4(p + 12), w3, b);
+            a = guideFma(samples4(p + 8), w2, a);
+            b = guideFma(samples4(p + 12), w3, b);
         }
         precise vec4 pairs = a + b;
         precise float head = (pairs.x + pairs.y) + (pairs.z + pairs.w);
@@ -121,7 +135,7 @@ void main() {
             for (int k = 0; k < taps; ++k) {
                 int p = base + k * 32;
                 vec4 v = vec4(filtered[p], filtered[p + 512], filtered[p + 1024], filtered[p + 1536]);
-                sums = fma(vec4(pc.down.v[table + y0].weight[k]), v, sums);
+                sums = guideFma(vec4(pc.down.v[table + y0].weight[k]), v, sums);
             }
             int q = (17 + g) * planeSize() + (y0 + localY) * pc.w + x;
             pc.d.v[q] = sums.x;
@@ -135,7 +149,7 @@ void main() {
             int taps = pc.down.v[table + y].taps;
             precise float sum = 0.0;
             for (int k = 0; k < taps; ++k)
-                sum = fma(pc.down.v[table + y].weight[k], filtered[(start + k) * 32 + lane], sum);
+                sum = guideFma(pc.down.v[table + y].weight[k], filtered[(start + k) * 32 + lane], sum);
             pc.d.v[(17 + g) * planeSize() + y * pc.w + x] = sum;
         }
     }
