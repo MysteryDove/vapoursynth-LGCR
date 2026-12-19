@@ -2614,7 +2614,7 @@ void detailTransferImpl(const LGCRData *d, Plane &outU, Plane &outV,
                         if (gather && ox + lanes < ow && oy + 1 < oh)
                             return tangentDetail(tensors, dl, ox, oy, float(d->stretch), oy - first);
 #endif
-                        float detail[lanes];
+                        float detail[Backend::lanes];
                         for (int i = 0; i < lanes; ++i) detail[i] = detailAt(ox + i);
                         return hn::LoadU(df, detail);
                     };
