@@ -192,7 +192,9 @@ benchmark: $(TARGET)
 uprofile: $(TARGET) test/stream
 	$(PYTHON) test/uprofile_matrix.py $(UPROFILE_ARGS)
 
-asan-check: private export LD_PRELOAD := $(shell $(CXX) -print-file-name=libasan.so)
+# Python loads the C++ runtime with VapourSynth. Make __cxa_throw visible
+# when ASan initializes its interceptors, keeping ASan first in the list.
+asan-check: private export LD_PRELOAD := $(shell $(CXX) -print-file-name=libasan.so):$(shell $(CXX) -print-file-name=libstdc++.so.6)
 asan-check: private export ASAN_OPTIONS := detect_leaks=0
 asan-check: private export UBSAN_OPTIONS := halt_on_error=1
 asan-check: liblgcr_asan.so
