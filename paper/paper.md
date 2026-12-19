@@ -622,18 +622,50 @@ method definitions.
 Section 2.5. The primary guide uses the overlap of a two-pixel aperture with
 each unit pixel cell, including fractional coverage at the reported chroma
 location. The earlier half-open box model remains available for replication.
-A local regression compares predictions of sampled chroma from sharp and
-blurred luma. Evidence for partial blur or conflicting gradient directions
-reduces the extra correction toward the Algo 6 estimate.
 
-Let $z$ denote this estimate after refinement, $c$ the input chroma and
-$D$ a frame-specific mixture of area, Lanczos3 and triangular sampling
-operators. The update projects the residual $c-Dz$ back onto the output
-grid using normalized transpose weights. A frame-level estimate can
-suppress the step when compression or model uncertainty is high. Local
-gain depends on residual energy, chroma contrast and prior corrections.
-A joint U/V direction check and local bounds limit excursions. Optional
-collaborative filtering was disabled throughout this comparison.
+In each 5 × 5 chroma window, Algo 7 fits U and V as affine functions of
+luma sampled with area, triangle and cubic filters. It compares the best
+fit with two blurred guides. Even when a sharp guide wins, a blurred
+guide may explain part of the residual along the fitted U/V slopes.
+Evidence of partial blur or disagreement between gradient directions
+pulls the result toward the Algo 6 estimate. The triangle guide can also
+fit soft chroma, so it must meet a stricter error threshold.
+
+**Numerical stability.** At integer siting, area and triangle can produce
+identical guides. Switching to the stricter triangle threshold on a
+rounding difference can then change the reconstruction. We evaluate
+candidate fits in double precision and favor area when the two errors
+differ by at most $10^{-12}$. At equal resolution we read the structure
+tensor directly, including on the last row and column, to avoid losing a
+weak response through interpolation next to a strong edge.
+
+**Adaptive back-projection.** Let $z$ be the refined chroma and $c$ the
+observed 4:2:0 samples. For each sampling operator $D_k$ (area, Lanczos3
+or triangle), let $B_k$ denote its normalized transpose. Frame weights
+$w_k$ sum to one. We form a single residual on the input grid and apply
+local gain $g$ before projecting it back to full resolution.
+
+$$
+r = c - \sum_k w_k D_k z, \qquad
+z^+ = \mathcal{C}_z\left(z + \alpha \sum_k w_k B_k(g\,r)\right).
+$$
+
+- **Sampling uncertainty.** The mixture uses relative fit errors on
+  high-contrast patches and evidence of lobes in the chroma profiles.
+  Blur can make the filters hard to distinguish. On band-limited edges
+  the estimator increases the Lanczos3 weight unless area has clear support.
+- **Compression.** The frame gain $\alpha$ decreases with weak model
+  support. Comparing high-frequency coefficients in aligned and shifted
+  4 × 4 chroma blocks helps detect detail lost to quantization. Together
+  with a curvature measure, this can disable BP for the frame.
+- **Bleeding and ringing.** The local gain discounts large residuals
+  and isolated impulses with high curvature but weak gradients. It
+  penalizes corrections perpendicular or opposite to the U/V curvature
+  vector. The latter penalty relaxes as the Lanczos3 weight rises because negative
+  lobes can require a reversal. The clamp $\mathcal{C}_z$ uses local
+  chroma bounds expanded to include $z$, so a zero update leaves $z$ intact.
+
+Optional collaborative filtering was disabled throughout this comparison.
 
 **Protocol.** We used 64 single-edge scenes (seeds 24000–24063) and 128
 mixed scenes (25000–25127), each 96 × 96 pixels. Clean inputs crossed
@@ -676,15 +708,39 @@ The [evaluation script](../evaluation/v4_defaults.py) regenerates all
 36,864 observations across twelve configurations. Commands appear under
 [Reproducibility and Data Availability](#reproducibility-and-data-availability).
 
-### 3.10 When does fringe suppression remove intended color?
+### 3.10 Algo 8 and the risk of removing intended color
 
-Algo 8 adds an optional correction for opposing magenta and green tints
-around narrow highlights. It tests whether a displacement persists in a
-neighborhood, protects strokes that continue along the edge, and limits
-changes that increase disagreement with the sampled chroma. On accepted
-pixels, a guard limits increases in the magnitude of $(U+V)/2$ during BP.
-A second step attenuates the remaining tint. Both subtract the same amount
-from U and V, preserving Y and the U−V component before quantization.
+Algo 8 adds a selective correction to Algo 7. A narrow highlight can have
+opposing magenta and green shoulders because the color channels are
+displaced. An artist can also paint the same pair of colors. We use three
+checks before changing the tint $t=(U+V)/2$.
+
+1. **Ridge shape.** Horizontal and vertical profiles must show a bright,
+   nearly neutral peak, opposing shoulders and weak outer tails. The
+   center of $(U-V)/2$ must lie outside the interval between its two
+   flanks. A monotone transition between two colors fails this check.
+2. **Spatial consistency.** Color that continues along the edge reduces
+   confidence. Where the surrounding image provides independent evidence,
+   a 7 × 7 fit on the input chroma grid tests the displacement model
+   $t \approx b + d_x Y_x + d_y Y_y$, using sampled luma derivatives.
+   The fit can veto a correction but cannot introduce one.
+3. **Reconstruction residual.** Before BP, we test each proposed tint
+   subtraction through an area aperture at the reported chroma location.
+   We scale it down if it would increase the absolute tint error of any
+   affected input sample by more than $2/255$. This budget applies to
+   one proposal at a time. Neighboring edits can have a larger joint effect.
+
+Let $w$ be the resulting confidence and $t_0,t_1$ the tint before and
+after BP. The BP guard removes a fraction $w$ of any increase in tint
+magnitude. Suppression then attenuates the tint that remains.
+
+$$
+t_g = t_1 - w\,\mathrm{sign}(t_1)\max(0,|t_1|-|t_0|), \qquad
+t_{\mathrm{out}} = (1-w)t_g .
+$$
+
+The guard alone returns $t_g$. Both operations subtract equal amounts
+from U and V, preserving Y and U−V before clipping and quantization.
 
 We used [paired short strokes](../evaluation/fringe_lines.py) with identical
 luma, endpoints and background. One member carried a displacement proportional
@@ -730,137 +786,17 @@ with partially covered lines and centered siting, the mean difference
 after aligning a one-pixel pan rose from 1.175 to 1.236. Reduced bleed
 therefore does not guarantee greater stability in motion.
 
-**Temporal reconstruction.** `TRecon` retains Algo 2 as its default.
-With Algo 7 or 8 it reconstructs each frame, searches integer displacements
-on 16 × 16 luma blocks and checks luma and chroma agreement before blending
-U and V. Scene-change flags bound the reference window. We compared an
-intermediate implementation with CUDA spatial reconstruction and CPU
-motion search and fusion against the same pipeline with both temporal
-stages on CUDA. Across 660 test frames, 8-, 10-, 12-, 14- and 16-bit integer
-samples agreed exactly. The maximum absolute float difference was
-$2.98 \times 10^{-8}$. This measures implementation agreement only.
-
-We timed a repeated six-frame horizontal pan from one still at 3840 × 2160
-in YUV420P16, with one neighbor on each side, a six-pixel search radius
-and `tsad=0.02`. The system used Linux, a Ryzen 9 5950X and an RTX 5080
-over PCIe 4.0 ×16. Four workers kept eight requests in flight. The table
-gives median completed frames per second over six warmed runs, with CUDA
-synchronized at both timing boundaries. Input conversion, decoding and
-display were excluded.
-
-| Frame path | Algo 7, CPU temporal | Algo 7, CUDA temporal | Algo 8, CPU temporal | Algo 8, CUDA temporal |
-|---|---:|---:|---:|---:|
-| R78 host frames | 47.2 | 270.4 | 47.6 | 269.6 |
-| Classic A15, automatic page locking | 50.9 | 444.8 | 50.4 | 440.1 |
-| R81 GPU frames | unavailable | 442.3 | unavailable | 423.0 |
-
-The R81 CUDA path kept pixels on the GPU, with a 12-byte model readback per spatial
-reconstruction for adaptive BP. Including upload and download in a
-separate Algo 7 run gave 185.9 frames per second. The single-image workload,
-frame reuse and memory path limit how far these timings generalize.
-
-### 3.12 Vulkan reconstruction and frame transfers
-
-The Vulkan implementation uses the same sampling tables and scene boundaries
-as CUDA. On R81 it reads the core's buffers directly, shares the center Y
-plane and writes U and V. Adaptive BP parameters stay on the device. Host
-input uses a separate transfer path. On Classic both backends register
-reused pages within a shared budget and fall back to copying when needed.
-
-We repeated the six-frame pan from Section 3.11 on the same machine with
-driver 620.73.04. Entries give median frames per second across six runs
-of 360 frames after 90 warm-up frames. Profiling was disabled. Each
-resident run ended with a counted frame downloaded after all preceding
-submissions to include the time needed to finish queued work.
-
-| 4K P16 frame path | Backend | Recon 7 | Recon 8 | TRecon 7 | TRecon 8 |
-|---|---|---:|---:|---:|---:|
-| R78 host | CUDA | 275.4 | 277.5 | 273.8 | 270.8 |
-| R78 host | Vulkan | 343.9 | 339.8 | 343.3 | 342.7 |
-| Classic A15 host | CUDA | 602.2 | 584.9 | 447.8 | 428.6 |
-| Classic A15 host | Vulkan | 560.1 | 523.5 | 426.5 | 411.9 |
-| R81 resident | CUDA | 632.0 | 596.2 | 435.9 | 414.6 |
-| R81 resident | Vulkan | 598.7 | 576.9 | 447.3 | 434.3 |
-| R81 upload and download every frame | CUDA | 188.2 | 191.9 | 186.0 | 183.8 |
-| R81 upload and download every frame | Vulkan | 191.2 | 188.1 | 186.9 | 188.9 |
-
-Separate timestamp runs isolated the main costs. With Algo 7, sharing
-column sums across a subgroup and deferring the blurred-guide comparison
-reduced the median spatial fit from 1,178 to 314 µs. Skipping whole tiles
-outside the dilated activity mask then reduced guide construction from 342
-to 139 µs and Spline36 from 296 to 215 µs. The benefit depends on the
-fraction of the frame occupied by edges. The host rates also depend on
-reuse of the six input frames. In a separate three-run check that allocated
-new input planes with a one-code change per sample, Classic Vulkan Recon 7
-delivered 338 fps including the cost of that input operation.
-
-Across 82 comparisons with the first Vulkan implementation, optimized U
-and V matched sample for sample. The cases covered pans, the original still
-at three sizes and synthetic mixtures of sharp and soft edges at six chroma
-locations. Relative to CPU, the maximum difference on this set was one
-16-bit code or 1.60 × 10⁻⁶ in float. A separate border test exposed
-cancellation when CPU interpolation used a unit fraction to recover a weak
-tensor next to a strong edge. Equal-size reconstruction now reads that
-tensor directly, including at the last row and column.
-
-Offline compilation produced no register spills across 684 CUDA kernel
-builds (CUDA 12.9 and 13.3, SM 75, 80, 86, 89, 100 and 120). Mesa RADV
-26.0 and 26.2 reported no register spills or private scratch in 1,014
-Vulkan pipeline builds, covering nine AMD targets in total. The AMD tests
-used a simulated device for compilation. All throughput figures above
-were measured on the RTX 5080.
-
-### 3.13 Vulkan register pressure and throughput
-
-We repeated the Section 3.12 timing protocol after revising the Vulkan
-shaders and overlapping the BP estimator with independent spatial work.
-The previous Vulkan rows use the earlier shaders and dispatch order
-with the same host API support. The other rows use the Linux x64
-plugin containing both GPU backends. All rates are medians in frames per
-second. The six input frames are reused.
-
-| 4K P16 frame path | Backend | Recon 7 | Recon 8 | TRecon 7 | TRecon 8 |
-|---|---|---:|---:|---:|---:|
-| Classic A15 | Previous Vulkan | 571.3 | 550.3 | 424.5 | 403.8 |
-| Classic A15 | Vulkan | 641.4 | 632.5 | 529.7 | 472.5 |
-| Classic A15 | CUDA | 604.1 | 555.8 | 423.0 | 422.9 |
-| R81 resident | Previous Vulkan | 578.5 | 590.4 | 446.1 | 450.8 |
-| R81 resident | Vulkan | 753.6 | 736.6 | 548.4 | 523.0 |
-| R81 resident | CUDA | 642.8 | 611.9 | 453.1 | 430.5 |
-
-With new input planes on every frame as in Section 3.12, Classic Recon 7
-delivered 335 fps on Vulkan and 332 on CUDA over three runs. The input
-operation and host transfers limit both paths. Disabling the activity
-mask (`sparse=False`) reversed the ranking on R81. In three runs of 210
-frames after 90 warm-up frames, Vulkan Recon 7 reached 281 fps, up from
-248 with the earlier shaders. CUDA reached 291 fps.
-
-In separate R81 timestamp runs, the sum of median stage times for Recon 7
-fell from 1.409 to 1.226 ms. Reverting one change at a time increased
-that sum by 72 µs for regression, 63 µs for guide construction, 25 µs
-for BP and 23 µs for separate estimator barriers. The effects overlap.
-The BP update saved most of the BP time. The residual stayed near 137 µs.
-For Recon 8 the fringe pass fell from 67 to 53 µs. For TRecon 7 motion
-search fell from 366 to 329 µs.
-
-On this driver, disassembly of the original regression shader showed
-three local loads and three local stores in a double-precision division
-helper. The pan generated no local traffic. On a dense 1080p pattern
-of repeated highlights, the L1TEX counters recorded 5,208 local sectors per frame in
-each direction. Repeating regression 64 times raised each count to
-333,312. Repeating fringe removal or BP residual computation left the
-counts unchanged. Regression, fringe removal and the BP residual used
-28, 28 and 12 bytes of additional shared memory per invocation for
-private temporaries. The revised versions of all three shaders had no local
-loads or stores and used only the shared memory declared in the source.
-These observations apply to the RTX 5080 and driver 620.73.04.
-
-Candidate windows still undergo full FP64 evaluation before model
-selection. Omitting that step changed 1,540 model choices in a stress
-test of 524,288 windows. Against the previous Vulkan implementation,
-all 42 P16 cases matched exactly. Across 40 float cases two chroma
-samples changed by at most 1.50 × 10⁻⁸. All 880 additional stress
-cases matched exactly.
+**Temporal reconstruction.** `TRecon` defaults to Algo 2. With Algo 7
+or 8 it first reconstructs each frame independently. Scene-change flags
+limit the reference window. Integer motion search on 16 × 16 luma blocks
+supplies candidate matches. When both temporal neighbors are available,
+their motion vectors must be opposite. An odd displacement on a subsampled
+axis gives the pair a complementary sampling phase, so agreement between
+the neighbors receives extra weight. A shared U/V weight falls with
+temporal distance, poor motion confidence and pixel disagreement in luma
+or chroma. A separate cap on pixel tolerance limits blending across
+occlusions even when the motion search allows a large error. If no match
+survives, the center frame retains its spatial reconstruction.
 
 ## 4. Discussion
 
@@ -969,9 +905,9 @@ filled, the paper should say "animation-style synthetic content," not
 8. **Metrics are signal-domain proxies.** Edge MAE and alpha profiles do not
    model viewing distance, display conversion, or perceptual masking. The
    projection assumes a two-color local boundary.
-9. **No temporal or runtime claim.** Animation cadence, repeated frames,
-   temporal consistency, implementation speed, and memory use are outside the
-   study.
+9. **Temporal scope.** The phase test in Section 3.11 uses a synthetic pan.
+   It cannot establish whether temporal fusion reduces flicker or introduces
+   ghosting on animation with repeated frames and changes in cadence.
 10. **Non-monotonic ablations.** Rescue, anisotropy, and credibility gating do
     not each improve aggregate Jinc3 results. They must not be presented as
     universally beneficial components.
@@ -987,9 +923,9 @@ filled, the paper should say "animation-style synthetic content," not
     needed before making a general kernel-ranking claim.
 13. **Sequential Wada and hybrid study.** The direct Wada comparison was
     designed only after both earlier result sets were observed. Its scenes are
-    new, but they use the same generator. The additive hybrid is not a native
-    EJBF-base implementation, has no optimized plugin path, and visibly harms
-    soft-chroma scenes; its lower aggregate synthetic endpoint is exploratory.
+    new, but they use the same generator. The additive hybrid combines
+    separately reconstructed outputs and visibly harms soft-chroma scenes.
+    Its lower aggregate synthetic endpoint is exploratory.
 
 ### 4.5 Beyond Jinc
 
@@ -1037,8 +973,9 @@ soft-chroma gate; report both objective profiles and a blinded paired preference
 study; and cluster inference by work and shot. Neither the true degradation
 label nor the synthetic condition label may be supplied to that selector. A
 separate frequency/phase sweep should broaden the current axial rescue and
-Nyquist diagnostics. Temporal reconstruction should remain a later extension
-until the single-frame claim is stable.
+Nyquist diagnostics. A separate sequence study should compare Algo 7 and
+Algo 8 with and without temporal fusion, measuring flicker on moving
+highlights and color loss on intentional two-tone strokes.
 
 ## 5. Conclusion
 
@@ -1056,12 +993,13 @@ shows that an exploratory additive hybrid improves co-edges while failing on
 soft chroma. This identifies conditional combination as a testable next step,
 not as a validated replacement method.
 
-The controlled study is technically ready for a transparent GitHub working-
-paper release, and the repository includes an explicit MIT license, but it
-still needs a versioned archival release. It is not ready to claim
-effectiveness on released animation.
-That claim requires the licensed real-domain and subjective evaluation
-specified in the publication plan.
+In the exploratory follow-up, Algo 7 with Spline36 reduced mean edge
+error relative to the previous default. BP reduced error on clean mixed
+scenes by 13%. At QP 34 and 40 the difference vanished at the reported
+precision. Algo 8 reduced error on every displaced test stroke but
+increased it on 10 of 144 painted counterparts. These failures motivate
+keeping fringe suppression optional. Claims about released animation
+still require a licensed corpus and blinded viewing tests.
 
 ## Reproducibility and Data Availability
 
@@ -1085,17 +1023,11 @@ python3 -m evaluation.fringe_lines --plugin "$LGCR_PLUGIN" --label current \
     --out build/lines --compact --no-charts
 ```
 
-The two commands write fresh measurements under `build/`. Sections 3.11
-through 3.13 record local engineering comparisons. The intermediate builds and timing
-source image are outside the archive. The [downsampling tests](../test/test_downsample.py)
-check stroke bleed, phase stability and ramp error on smaller fixtures.
-The [benchmark](../test/benchmark.py) accepts `--mode throughput` with
-`--preset v4` for Recon or `--preset filters` for TRecon. Select
-`--backend vulkan` or `--backend cuda`, supply an image and use
-`--no-profile` for throughput. On R81, `--gpu-io` keeps inputs resident
-and `--gpu-roundtrip` includes both transfers per frame. The
-[CUDA](../test/cuda_resources.py) and [RADV](../test/vulkan_resources.py)
-checks document the offline compilation procedure.
+The two commands write fresh measurements under `build/`. The earlier
+downsampling build in Section 3.11 is outside the archive. The
+[downsampling tests](../test/test_downsample.py) check stroke bleed,
+phase stability and ramp error on smaller fixtures. The
+[temporal tests](../test/test_temporal.py) cover motion and scene boundaries.
 
 ## References
 
