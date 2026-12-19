@@ -7,6 +7,17 @@ ivec2 lowSize() { return ivec2(pc.w, pc.h); }
 ivec2 highSize() { return lowSize() * 2; }
 int wordPitch() { return (2 * pc.w + 31) / 32; }
 
+// GLSL.std.450 Fma can be lowered to separate instructions. For
+// this uniform input both 1 +/- x are exact, but their product rounds
+// to one. A split multiply-add would lose the entire -x^2 residual.
+bool nativeFma() {
+    precise float x = float(256 + (pc.w & 255)) * 1.1920928955078125e-7;
+    precise float tiny = x * x;
+    precise float residual = fma(1.0 + x, 1.0 - x, -1.0);
+    precise float up = 1.0 + tiny, down = 1.0 - tiny;
+    return residual == -tiny && up == 1.0 && down == 1.0;
+}
+
 int pixelIndex(ivec2 p, int width) {
     return p.y * width + p.x;
 }

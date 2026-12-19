@@ -1,5 +1,5 @@
-// Scratch local to a single frame. Only the three leading floats need to
-// travel back to the host, for the filter's output frame properties.
+// The estimator scratch is shared across submissions on one queue.
+// Only pc.stats (Lanczos, Triangle, gain) stays with each cached frame.
 #include "common.glsl"
 
 struct ModelCell {
@@ -14,7 +14,6 @@ struct ModelCandidate {
 // Independent workgroups produce partial sums. This avoids requiring
 // floating-point atomics or a particular subgroup size.
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer ModelStats {
-    float lanczos, triangle, gain;
     uint samples, hits;
     ModelCell cells[400];
     ModelCandidate candidates[400][21];
@@ -23,7 +22,7 @@ layout(buffer_reference, std430, buffer_reference_align = 8) buffer ModelStats {
     dvec2 roughness[144];
     dvec4 bands[512];
 };
-#define model ModelStats(pc.stats)
+#define model ModelStats(pc.io.scratch)
 
 vec2 observedUV(int p) {
     int n = pc.w * pc.h;

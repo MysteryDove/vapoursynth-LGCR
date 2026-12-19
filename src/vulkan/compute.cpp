@@ -9,6 +9,8 @@ namespace {
 
 struct Axis { int start, taps, offset; };
 struct RawPlane { uint32_t lo, hi; int pitch; };
+struct FrameIO { RawPlane planes[6]; VkDeviceAddress scratch; };
+static_assert(offsetof(FrameIO, scratch) == 72 && sizeof(FrameIO) == 80);
 static_assert(sizeof(RawPlane) == 12 && sizeof(BPEstimate) == 12);
 static_assert(sizeof(ReduceRow) == 80 && sizeof(ExpandRow) == 44 && sizeof(estimator::BlurFilter) == 132);
 
@@ -75,7 +77,8 @@ void Workspace::prepare(Device &dev, const LGCRData &d, bool spatial, bool tempo
 }
 
 void Workspace::reconstruct(Submission &sub, const LGCRData &d, const Plan &plan, BPEstimate model,
-                            const Frame &src, const Frame &dst) {
+                            const Frame &src, const Frame &dst, const Buffer &report,
+                            VkDeviceSize offset) {
     auto &dev = sub.dev;
     const int W = d.outW, H = d.outH, w = W/2, h = H/2;
     const int bits = d.viOut.format.bitsPerSample, storage = d.viOut.format.bytesPerSample * 8;
@@ -88,50 +91,51 @@ void Workspace::reconstruct(Submission &sub, const LGCRData &d, const Plan &plan
         LocalGain*(adaptive && d.bpLocal) | Bleed*(adaptive && d.bpBleed) |
         Fringe*(fringe && d.fringe) | FringeBP*(fringe && d.fringeBP);
     Parameters pc{samples.address, plan.down, plan.up, plan.bank, plan.axes, plan.weights,
-                  stats.address, metadata.address, d.reg*d.reg, w, h, bits, flags,
+                  report.address + offset, metadata.address, d.reg*d.reg, w, h, bits, flags,
                   float(d.shiftX), float(d.shiftY), float(d.strength), float(d.stretch),
                   float(d.ms), float(d.qgate),
                   std::max(float(d.sigma*d.sigma), std::numeric_limits<float>::min()),
                   float(d.arMargin), bm ? float(d.sigma) : 0.f, float(d.bp)};
-    RawPlane io[6];
+    // Resident frames use the first 12 bytes of stats for the report.
+    // Align the reusable estimator scratch to the next dvec4 boundary.
+    FrameIO io;
+    io.scratch = adaptive ? stats.address + 32 : 0;
     for (int i = 0; i < 6; ++i) {
         const auto &f = i < 3 ? src : dst;
         auto addr = f.addr[i%3];
-        io[i] = {uint32_t(addr), uint32_t(addr >> 32), f.pitch[i%3]};
+        io.planes[i] = {uint32_t(addr), uint32_t(addr >> 32), f.pitch[i%3]};
     }
-    dev.CmdUpdateBuffer(sub.cmd, metadata.buffer, 0, sizeof(io), io);
+    dev.CmdUpdateBuffer(sub.cmd, metadata.buffer, 0, sizeof(io), &io);
     if (!adaptive && d.bp > 0)
-        dev.CmdUpdateBuffer(sub.cmd, stats.buffer, 0, sizeof(model), &model);
+        dev.CmdUpdateBuffer(sub.cmd, report.buffer, offset, sizeof(model), &model);
     sub.barrier(transfer, compute);
     auto run = [&](const char *name, int x, int y, int z = 1, int spec = 0) {
         sub.dispatch(name, &pc, sizeof(pc), x, y, z, spec);
     };
     run("unpack", groups(w, 32), groups(h, 8), 1, storage);
     sub.barrier();
-    if (adaptive) {
-        run("model_cells", 400, 1);
-        if (w >= 11 && h >= 11) {
-            sub.barrier();
+    // The estimator and spatial passes write disjoint buffers. They
+    // can share the spatial passes' existing synchronization points.
+    const bool fitModel = adaptive && w >= 11 && h >= 11;
+    if (adaptive) run("model_cells", 400, 1);
+    if (d.sparse) run("spatial_seed", groups(W, 32), groups(H, 8));
+    if (fitModel || d.sparse) {
+        sub.barrier();
+        if (fitModel) {
             run("model_candidates", 400, 21);
             if (d.bpFrame || d.bpSoft) run("model_quality", 6, 12, 2);
             if (d.bpSoft) run("model_band", 128, 4);
             run("model_lobes", groups(w, 32), groups(h, 4), 2);
-            sub.barrier();
-            run("model_scores", 400, 1);
-            sub.barrier();
-            run("model_decide", 1, 1);
         }
-    }
-    if (d.sparse) {
-        run("spatial_seed", groups(W, 32), groups(H, 8));
-        sub.barrier();
-        run("spatial_dilate", groups(W, 1024), groups(H, 8));
+        if (d.sparse) run("spatial_dilate", groups(W, 1024), groups(H, 8));
         sub.barrier();
     }
+    if (fitModel) run("model_scores", 400, 1);
     // Specialize away the software rounding path on hardware GPUs.
     const bool software = dev.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
     sub.dispatch("spatial_guide", &pc, sizeof(pc), groups(w, 32), groups(h, 32), 5, 0, software ? 1 : -1);
     sub.barrier();
+    if (fitModel) run("model_decide", 1, 1);
     run("spatial_spline", groups(W, 32), groups(H, 32), 3);
     if (d.ms > 0) run("spatial_mutual", groups(w, 32), groups(h, 8));
     sub.barrier();
@@ -156,7 +160,7 @@ void Workspace::reconstruct(Submission &sub, const LGCRData &d, const Plan &plan
         sub.barrier(compute, transfer);
         dev.CmdFillBuffer(sub.cmd, samples.buffer, 37*plane, 4*plane, 0);
         sub.barrier(transfer | compute, compute);
-        run("fringe", groups(W, 32), groups(H, 8));
+        run("fringe", groups(w, 32), groups(H, 6));
     } else {
         sub.barrier();
     }

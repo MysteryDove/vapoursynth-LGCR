@@ -28,7 +28,8 @@ struct Workspace {
     Buffer samples, stats, metadata;
     void prepare(Device &dev, const LGCRData &d, bool spatial, bool temporal);
     void reconstruct(Submission &sub, const LGCRData &d, const Plan &plan, BPEstimate model,
-                     const Frame &src, const Frame &dst);
+                     const Frame &src, const Frame &dst, const Buffer &report,
+                     VkDeviceSize offset = 0);
     void fuse(Submission &sub, const LGCRData &d, const Window &frames, int count);
 };
 

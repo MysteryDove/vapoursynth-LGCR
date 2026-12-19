@@ -6,13 +6,15 @@
 
 // One workgroup per reference and 16x16 block. Each displacement visits
 // the same decimated 8x8 luma samples in row-major order as the CPU.
-layout(local_size_x=128) in;
+// The 13x13 search has 91 paired lanes. Three 32-lane subgroups
+// cover every pair without keeping an extra warp for the halo.
+layout(local_size_x=96) in;
 layout(constant_id=1) const int searchRadius = -1;
 shared float center[64];
 shared float tile[32 * 29];
 shared float zeroCost;
-shared uvec2 winners[128];
-shared uint changed[128];
+shared uvec2 winners[gl_WorkGroupSize.x];
+shared uint changed[gl_WorkGroupSize.x];
 
 float luma(TemporalFrame f, ivec2 p, float peak, float scale) {
     float value = readCode(f.y, f.sy, p);
@@ -51,8 +53,10 @@ int pairRow(int y) { return ((y * 19) & 31) * 29; }
 uvec2 searchPairs(TemporalFrame other, ivec2 pos, ivec2 size, ivec2 frame,
                   int tid, float peak, float scale) {
     int column = tid % 32;
-    if (column < 28) {
-        for (int i = tid / 32; i < 28; i += 4) {
+    // The last decimated sample is at 14. With a ±6 halo, only
+    // indices 0..26 are used, exactly nine rows per 32 lanes.
+    if (column < 27) {
+        for (int i = tid / 32; i < 27; i += 3) {
             ivec2 p = pos + ivec2(column, i) - 6;
             bool inside = all(lessThan(uvec2(p), uvec2(frame)));
             tile[pairRow(i) + pairColumn(column)] = inside ? luma(other, p, peak, scale) : 0.0;
@@ -87,7 +91,7 @@ uvec2 searchPairs(TemporalFrame other, ivec2 pos, ivec2 size, ivec2 frame,
     return best;
 }
 
-// Tile large searches in 8x16 displacements. A 24-word pitch steps
+// Tile large searches in 8x12 displacements. A 24-word pitch steps
 // back eight banks per row, pairing four rows without a 32-bank conflict.
 uvec2 searchTiles(TemporalFrame other, ivec2 pos, ivec2 size, ivec2 frame,
                   int tid, float peak, float scale, int radius) {
@@ -95,12 +99,12 @@ uvec2 searchTiles(TemporalFrame other, ivec2 pos, ivec2 size, ivec2 frame,
     ivec2 lo = max(ivec2(-radius), -pos);
     ivec2 hi = min(ivec2(radius), frame - pos - size);
     uvec2 best = uvec2(~0u);
-    for (int row = lo.y; row <= hi.y; row += 16) {
+    for (int row = lo.y; row <= hi.y; row += 12) {
         for (int col = lo.x; col <= hi.x; col += 8) {
             ivec2 base = ivec2(col, row);
-            for (int j = tid / 32; j < 32; j += 4) {
+            for (int j = tid / 32; j < 26; j += 3) {
                 ivec2 p = pos + base + ivec2(tid % 32, j);
-                if (tid % 32 < pitch && all(lessThan(p, frame)))
+                if (tid % 32 < 22 && all(lessThan(p, frame)))
                     tile[j * pitch + tid % 32] = luma(other, p, peak, scale);
             }
             barrier();

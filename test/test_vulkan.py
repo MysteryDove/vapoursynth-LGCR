@@ -122,6 +122,21 @@ def check_sparse_tiles():
                   algo=8, strength=.42, qgate=.25, ar=-1)
 
 
+def check_integer_fits():
+    # Planar ramps put Area and Triangle near a tie. Add sharp correlated
+    # patches and flat rows to exercise both the FP64 replay and the screen.
+    y, x = np.indices((94, 246))
+    luma = .12 + .0017*x + .002*y + .19*((x+2*y) % 53 < 4)
+    luma[36:54] = .51
+    clips = []
+    for loc in SITING:
+        c = downsample_plane(luma - .5, "area", loc)
+        clips.append(make_420_clip(luma, .48*c, -.31*c, loc))
+    clip = core.std.Splice(clips).resize.Bilinear(format=vs.YUV420P16, dither_type="none")
+    for reg in (.005, .0005):
+        check_spatial(clip, algo=8, sparse=False, reg=reg)
+
+
 def check_validation(clip):
     stale = clip.std.SetFrameProps(_LGCR_total_us=73., _LGCR_vk_motion_us=42.)
     current = render(stale).get_frame(0)
@@ -218,10 +233,12 @@ for w, h in [(2, 2), (2, 18), (34, 2), (8, 8), (10, 10)]:
     check_spatial(source(16, w, h, 2, (0, 0)), algo=8, bm=True, bpkernel="mix")
 check_models()
 check_sparse_tiles()
+check_integer_fits()
 check_optional_passes()
 for case in [(8, 62, 34, 7, 0, 0, (0, 0)), (32, 2, 2, 7, 1, 0, (0, 0)),
              (10, 18, 10, 8, 1, 0, (0, 0)), (16, 66, 50, 7, 2, 6, (1, 0)),
              (16, 192, 96, 7, 1, 6, (1, 0)), (32, 96, 74, 8, 2, 6, (-3, 2)),
+             (16, 192, 90, 8, 1, 6, (6, -6)), (16, 158, 90, 7, 1, 13, (-7, 12)),
              (8, 80, 46, 7, 1, 6, (0, -1)), (16, 150, 34, 8, 5, 64, (64, 0)),
              (32, 98, 82, 7, 8, 8, (1, 0))]:
     check_temporal(*case)

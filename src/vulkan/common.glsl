@@ -22,7 +22,10 @@ layout(buffer_reference, scalar, buffer_reference_align=4) readonly buffer Reduc
 layout(buffer_reference, scalar, buffer_reference_align=4) readonly buffer ExpandTable { ExpandRow v[]; };
 layout(buffer_reference, scalar, buffer_reference_align=4) readonly buffer BlurTable { BlurFilter v[]; };
 layout(buffer_reference, scalar, buffer_reference_align=4) readonly buffer BPTable { BPAxis v[]; };
-layout(buffer_reference, scalar, buffer_reference_align=8) readonly buffer FrameIO { RawPlane src[3], dst[3]; };
+layout(buffer_reference, scalar, buffer_reference_align=8) readonly buffer FrameIO {
+    RawPlane src[3], dst[3];
+    F32 scratch;
+};
 
 const uint SPARSE = 1u, ADAPTIVE = 2u, FRAME_GATE = 4u, SOFT_GATE = 8u;
 const uint ATTENUATE = 16u, LOCAL_GAIN = 32u, BLEED = 64u;

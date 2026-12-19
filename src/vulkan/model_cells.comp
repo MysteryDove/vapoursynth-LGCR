@@ -11,9 +11,9 @@ shared float uvEnergy[2];
 void main() {
     int cell = int(gl_WorkGroupID.x), t = int(gl_LocalInvocationIndex);
     if (cell == 0 && t == 0) {
-        model.lanczos = 0.0;
-        model.triangle = 0.0;
-        model.gain = 0.0;
+        pc.stats.v[0] = 0.0;
+        pc.stats.v[1] = 0.0;
+        pc.stats.v[2] = 0.0;
         model.samples = 0;
         model.hits = 0;
     }

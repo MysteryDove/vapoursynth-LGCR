@@ -86,6 +86,7 @@ jobs:
 
             CPU processing needs no GPU driver. R81 supports GPU-resident input on the GPU backends.
         run: |
+          set -euo pipefail
           archives=(
             "dist/lgcr-$TAG-linux-x86_64.tar.gz"
             "dist/lgcr-$TAG-windows-x86_64.zip"
@@ -93,6 +94,13 @@ jobs:
             "dist/lgcr-$TAG-macos-arm64.tar.gz"
           )
           for archive in "${archives[@]}"; do test -s "$archive"; done
+          # gh ignores --target when a tag already exists. Recheck after
+          # the build so the packages cannot be attached to an older tag.
+          remote_tag="$(git ls-remote --tags origin "refs/tags/$TAG")"
+          if [[ -n "$remote_tag" ]]; then
+            echo "tag already exists: $TAG" >&2
+            exit 1
+          fi
           args=("$TAG" "${archives[@]}" --target "$SHA" --title "LGCR $TAG" --generate-notes --notes "$NOTES")
           if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
           gh release create "${args[@]}"

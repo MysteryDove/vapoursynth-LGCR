@@ -85,17 +85,32 @@ def main():
     stage.mkdir()
     binary = stage / ("liblgcr.dylib" if MACOS else plugin.name)
     shutil.copy2(plugin, binary)
+    version_string = tag.removeprefix("v") if tag else json.loads(
+        subprocess.check_output(["meson", "introspect", "build", "--projectinfo"]))["version"]
+    expected = [int(part) for part in version_string.split(".")[:2]]
     # R79 is the installed host. R81 lives in an isolated wheel directory and
     # supplies the build headers. Exercise the staged binary on both APIs.
     for version, site in [(79, ""), (81, str(tools / "vs81"))]:
         print(f"Testing CPU reconstruction on R{version}", flush=True)
         env = dict(os.environ, LGCR_PLUGIN=str(binary), PYTHONPATH=site, OPENBLAS_NUM_THREADS="1",
                    CUDA_VISIBLE_DEVICES="", VK_DRIVER_FILES=str(tools / "no-driver.json"))
+        probe = ("import json, os, vapoursynth as vs\n"
+                 "vs.core.std.LoadPlugin(os.environ['LGCR_PLUGIN'])\n"
+                 "print(json.dumps([vs.__version__.release_major, *vs.core.lgcr.version]))")
+        loaded = json.loads(subprocess.check_output([sys.executable, "-c", probe], env=env))
+        if loaded != [version, *expected]:
+            raise RuntimeError(f"Expected R{version} and LGCR {version_string}, got {loaded}")
         for suite in ("defaults", "temporal"):
             run(sys.executable, f"test/test_{suite}.py", env=env)
 
-    shutil.copy2("README.md", stage)
-    shutil.copy2("LICENSE", stage)
+    # Keep the examples available offline. Link the research material to
+    # the matching source revision instead of bundling experiment reports.
+    for name in ("LICENSE", "compare_coat.png", "compare_default.png"):
+        shutil.copy2(name, stage)
+    root = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/blob/{os.environ['GITHUB_SHA']}"
+    readme = Path("README.md").read_text(encoding="utf-8")
+    readme = re.sub(r"\]\(((?:paper|evaluation)/[^)]+)\)", rf"]({root}/\1)", readme)
+    (stage / "README.md").write_text(readme, encoding="utf-8")
     shutil.copy2("subprojects/highway-1.3.0/LICENSE-BSD3", stage / "HIGHWAY-LICENSE")
     if not ARM:
         shutil.copy2(tools / "cuda/LICENSE", stage / "CUDA-LICENSE")

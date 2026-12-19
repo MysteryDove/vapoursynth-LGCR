@@ -50,7 +50,8 @@ vec2 predict(int kernel, int taps) {
         vec2 p = vec2(columns[row][0][slot], columns[row][1][slot]);
         prediction = fma(vec2(pc.weights.v[wx+j]), p, prediction);
     }
-    barrier();
+    // The next kernel writes only tapRows before its first barrier,
+    // so all readers finish before columns can be overwritten.
     return prediction;
 }
 
@@ -85,17 +86,23 @@ float residualGain(int x, int y, vec2 c, vec2 delta) {
 
 void main() {
     if (pc.stats.v[2] <= 0) return;
-    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
-    int i = y*pc.w + x;
-    vec2 c = readObserved(min(y, pc.h-1)*pc.w + min(x, pc.w-1));
+    // Address the current tile directly. Reconstruct the output index
+    // after projection so neither the index nor its row spans the barriers.
+    // Padded lanes contribute to the tile but discard their own result.
+    int base = 4*int(gl_WorkGroupID.y)*pc.w + 32*int(gl_WorkGroupID.x);
+    int at = base + int(gl_LocalInvocationID.y)*pc.w + int(gl_LocalInvocationID.x);
+    vec2 c = readObserved(min(at, pc.w*pc.h-1));
     vec2 delta = vec2(0);
+    // Keep each filter length constant and the CPU accumulation order.
     vec3 weight = bpMixture();
-    for (int k = 0; k < 3; ++k) {
-        if (weight[k] <= 0) continue;
-        vec2 p = k == 1 ? predict(k, 12) : predict(k, 4);
-        delta = fma(vec2(weight[k]), c - p, delta);
-    }
+    if (weight.x > 0) delta = fma(vec2(weight.x), c - predict(0, 4), delta);
+    if (weight.y > 0) delta = fma(vec2(weight.y), c - predict(1, 12), delta);
+    if (weight.z > 0) delta = fma(vec2(weight.z), c - predict(2, 4), delta);
+
+    int x = int(gl_GlobalInvocationID.x);
+    int y = 4*int(gl_WorkGroupID.y) + int(gl_LocalInvocationIndex / 32u);
     if (x >= pc.w || y >= pc.h) return;
+    int i = y*pc.w + x;
     if ((pc.flags & ATTENUATE) != 0) delta *= residualGain(x, y, c, delta);
     pc.d.v[11*pc.w*pc.h+i] = delta.x;
     pc.d.v[12*pc.w*pc.h+i] = delta.y;

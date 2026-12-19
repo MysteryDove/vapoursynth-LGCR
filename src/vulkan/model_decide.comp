@@ -73,7 +73,7 @@ void main() {
         lanc += risk*max(0.0, 0.68 - lanc);
         tri *= 1.0 - risk;
     }
-    model.lanczos = lanc;
-    model.triangle = tri;
-    model.gain = gain;
+    pc.stats.v[0] = lanc;
+    pc.stats.v[1] = tri;
+    pc.stats.v[2] = gain;
 }

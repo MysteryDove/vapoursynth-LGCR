@@ -68,7 +68,9 @@ struct VulkanBackend {
         const auto &limits = dev->properties.limits;
         if (int64_t(d.outW / 2) * (d.outH / 2) > std::numeric_limits<int>::max() / 41 ||
             uint32_t(1 + (d.outW - 1) / 8) > limits.maxComputeWorkGroupCount[0] ||
-            uint32_t(1 + (d.outH - 1) / 8) > limits.maxComputeWorkGroupCount[1])
+            uint32_t(1 + (d.outH - 1) / 8) > limits.maxComputeWorkGroupCount[1] ||
+            ((d.fringe || (d.fringeBP && d.bp > 0)) &&
+             uint32_t(1 + (d.outH - 1) / 6) > limits.maxComputeWorkGroupCount[1]))
             throw std::runtime_error("frame exceeds Vulkan dispatch or indexing limits");
         work.prepare(*dev, d, !d.resident || !temporal, temporal);
 #ifdef LGCR_GPU_IO
@@ -147,7 +149,8 @@ struct VulkanBackend {
             }
             work.fuse(sub, d, frames, count);
         } else {
-            work.reconstruct(sub, d, *sampling, initialModel(d, center, api), frames[0], frames.back());
+            work.reconstruct(sub, d, *sampling, initialModel(d, center, api),
+                             frames[0], frames.back(), work.stats);
         }
         const bool async = gpuAsyncEnabled() && !sub.timing;
         sub.submit(!async);
@@ -202,6 +205,10 @@ struct VulkanBackend {
         const ptrdiff_t stride = d.outW * d.viOut.format.bytesPerSample;
         const size_t bytes = stride * d.outH;
         const bool model = d.bp > 0 && d.bpKernel != BPKernel::Area;
+        // Keep the estimate alongside each cached image. The download
+        // queue copies only these three floats for the frame properties.
+        const size_t statsOffset = 3 * bytes;
+        const size_t frameSize = statsOffset + sizeof(BPEstimate);
         auto offset = [&](int i) { return i ? window->frames[i - 1].offset : 0; };
 
         slot.commands.prepare(*dev, true, profile);
@@ -217,7 +224,7 @@ struct VulkanBackend {
         for (int i = 0; i <= count; ++i) {
             auto &entry = *entries[i];
             auto &raw = entry.image;
-            raw.allocate(*dev, 3 * bytes + sizeof(BPEstimate), vk::Memory::Frame);
+            raw.allocate(*dev, frameSize, vk::Memory::Frame);
             frames[i] = {{raw.address, raw.address + bytes, raw.address + 2*bytes},
                          {d.outW, d.outW, d.outW}, std::abs(offset(i))};
             if (entry.ready) continue;
@@ -228,11 +235,8 @@ struct VulkanBackend {
             vk::Frame input{};
             sub.barrier(allStages, allStages);
             direct &= upload(sub, src, api, slot.upload[misses++], raw, input);
-            work.reconstruct(sub, local, plan(local), initialModel(local, src, api), input, frames[i]);
-            if (model) {
-                sub.barrier(allStages, vk::transfer);
-                sub.copy(sub.cmd, work.stats.buffer, raw.buffer, sizeof(BPEstimate), 0, 3 * bytes);
-            }
+            work.reconstruct(sub, local, plan(local), initialModel(local, src, api),
+                             input, frames[i], raw, statsOffset);
         }
         const auto &base = entries[0]->image;
         if (count) {
@@ -241,11 +245,12 @@ struct VulkanBackend {
             sub.barrier(allStages, allStages);
             work.fuse(sub, d, frames, count);
         }
-        sub.barrier(allStages, vk::transfer);
+        // The processed semaphore carries the memory dependency to DMA.
+        if (sub.download == sub.cmd) sub.barrier(allStages, vk::transfer);
         auto &download = slot.download;
         if (model) {
             download.allocate(*dev, 2 * bytes + sizeof(BPEstimate), vk::Memory::Staging);
-            sub.copy(sub.download, base.buffer, download.buffer, sizeof(BPEstimate), 3 * bytes, 2 * bytes);
+            sub.copy(sub.download, base.buffer, download.buffer, sizeof(BPEstimate), statsOffset, 2 * bytes);
         }
         uint8_t *outputs[2]{};
         for (int p : {1, 2}) {

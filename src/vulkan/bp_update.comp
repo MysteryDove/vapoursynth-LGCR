@@ -6,8 +6,9 @@ layout(local_size_x = 32, local_size_y = 4) in;
 
 // One invocation updates a 2x2 quad. Keep U and V adjacent within each
 // row of a vector, allowing both horizontal phases to reuse the columns.
-shared vec4 columns[4][38];
-shared vec4 ranges[8][34];
+// The projection needs 4x38 entries. After its last barrier, the same
+// tile holds eight rows of 34 horizontal bounds.
+shared vec4 tile[8*34];
 
 vec2 residual(int x, int y) {
     int i = clamp(y, 0, pc.h-1)*pc.w + x;
@@ -31,7 +32,7 @@ void project(int k, int taps, float weight, inout vec4 left, inout vec4 right) {
             vec2 w = vec2(pc.weights.v[wy+j], pc.weights.v[wy+j+taps]);
             col = fma(w.xxyy, uv, col);
         }
-        columns[row][i] = col;
+        tile[row*38+i] = col;
     }
     barrier();
 
@@ -39,9 +40,9 @@ void project(int k, int taps, float weight, inout vec4 left, inout vec4 right) {
     int phase = x >= taps && x + taps < pc.w ? pc.w & ~1 : 2*x;
     int wx = tx.offset + phase*taps;
     vec4 a = vec4(0), b = vec4(0);
-    vec4 p = columns[row][lane];
+    vec4 p = tile[row*38+lane];
     for (int j = 0; j < taps; ++j) {
-        vec4 q = columns[row][lane+j+1];
+        vec4 q = tile[row*38+lane+j+1];
         a = fma(vec4(pc.weights.v[wx+j]), p, a);
         b = fma(vec4(pc.weights.v[wx+j+taps]), shiftX != 0 ? q : p, b);
         p = q;
@@ -58,22 +59,26 @@ vec4 mergeBounds(vec4 a, vec4 b) {
 // Each stored interval bounds a horizontal triple of observed samples.
 // Vertical triples and interpolation at each output phase follow below.
 void prepareBounds() {
-    for (int i = int(gl_LocalInvocationIndex); i < 34*8; i += 128) {
-        int x = clamp(32*int(gl_WorkGroupID.x) + i%34 - 1, 0, pc.w-1);
-        int y = clamp(4*int(gl_WorkGroupID.y) + i/34 - 2, 0, pc.h-1);
+    // Two overlapping triples share their middle two samples.
+    for (int i = int(gl_LocalInvocationIndex); i < 17*8; i += 128) {
+        int x = 32*int(gl_WorkGroupID.x) + 2*(i%17) - 2;
+        int y = clamp(4*int(gl_WorkGroupID.y) + i/17 - 2, 0, pc.h-1);
         int row = y*pc.w;
-        vec2 a = readObserved(row + max(x-1, 0));
-        vec2 b = readObserved(row + x);
-        vec2 c = readObserved(row + min(x+1, pc.w-1));
-        ranges[i/34][i%34] = vec4(min(min(a, b), c), max(max(a, b), c));
+        vec2 a = readObserved(row + clamp(x, 0, pc.w-1));
+        vec2 b = readObserved(row + clamp(x+1, 0, pc.w-1));
+        vec2 c = readObserved(row + clamp(x+2, 0, pc.w-1));
+        vec2 d = readObserved(row + clamp(x+3, 0, pc.w-1));
+        vec4 mid = vec4(min(b, c), max(b, c));
+        tile[2*i] = vec4(min(a, mid.xy), max(a, mid.zw));
+        tile[2*i+1] = vec4(min(d, mid.xy), max(d, mid.zw));
     }
     barrier();
 }
 
 void verticalBounds(int col, int y, out vec4 top, out vec4 bottom) {
-    int row = int(gl_LocalInvocationID.y);
-    vec4 a = ranges[row][col], b = ranges[row+1][col], c = ranges[row+2][col];
-    vec4 d = ranges[row+3][col], e = ranges[row+4][col];
+    int i = int(gl_LocalInvocationID.y)*34 + col;
+    vec4 a = tile[i], b = tile[i+34], c = tile[i+2*34];
+    vec4 d = tile[i+3*34], e = tile[i+4*34];
     vec4 middle = mergeBounds(mergeBounds(b, c), d);
     vec4 above = y == 0 ? middle : mergeBounds(mergeBounds(a, b), c);
     vec4 below = y+1 == pc.h ? middle : mergeBounds(mergeBounds(c, d), e);
@@ -133,12 +138,33 @@ void writeRow(int x, int y, vec2 a, vec2 b, vec4 l, vec4 r) {
     writePair(1, x, y, q);
 }
 
+// The two vertical output phases coincide for centered Area. The
+// first horizontal pair keeps its truncated weights from the CPU plan.
+void projectArea(int x, int y, float weight, out vec4 left, out vec4 right) {
+    vec2 a = residual(x, y), b = a;
+    if (pc.sx < 0 && x+1 < pc.w) {
+        vec2 r = residual(x+1, y);
+        if (x == 0) {
+            int offset = pc.axes.v[2].offset + 2;
+            b = fma(vec2(pc.weights.v[offset+1]), r, pc.weights.v[offset]*a);
+        } else {
+            b = 0.5*a + 0.5*r;
+        }
+    }
+    left = weight*a.xyxy;
+    right = weight*b.xyxy;
+}
+
 void main() {
     int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
     vec4 left = vec4(0), right = vec4(0);
     bool enabled = pc.stats.v[2] > 0;
     if (enabled) {
         vec3 weights = bpMixture();
+        if (weights.x > 0 && pc.sy == 0 && (pc.sx == 0 || pc.sx == -0.5)) {
+            projectArea(min(x, pc.w-1), min(y, pc.h-1), weights.x, left, right);
+            weights.x = 0;
+        }
         for (int k = 0; k < 3; ++k) {
             if (weights[k] <= 0) continue;
             if (k == 1) project(k, 6, weights[k], left, right);
@@ -156,11 +182,11 @@ void main() {
         tl = t;
         bl = b;
         if (pc.sx == 0) {
-            verticalBounds(col-1, y, tl, bl);
+            verticalBounds(x == 0 ? col : col-1, y, tl, bl);
             tl = fma(vec4(0.25), tl - t, t);
             bl = fma(vec4(0.25), bl - b, b);
         }
-        verticalBounds(col+1, y, tr, br);
+        verticalBounds(x+1 == pc.w ? col : col+1, y, tr, br);
         vec4 f = vec4(pc.sx == 0 ? 0.25 : 0.5);
         tr = fma(f, tr - t, t);
         br = fma(f, br - b, b);

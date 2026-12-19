@@ -31,12 +31,29 @@ vec4 samples4(int p) {
     return vec4(pc.d.v[p], pc.d.v[p + 1], pc.d.v[p + 2], pc.d.v[p + 3]);
 }
 
+// Like guideTail in cuda_v4.cuh. With u = 2^-24 and M the largest
+// partial magnitude, each rounded FMA loses at most 2uM. FastTwoSum
+// recovers s - t = d + e exactly, including cancellation. The second
+// FMA therefore rounds a quantity of size <= 4uM. Rounding it, adding
+// e and accumulating at most five residuals costs < 128u^2 M in all.
+// This path requires fused round-to-nearest FP32 arithmetic.
+void tailStep(inout float s, inout float error, inout float scale, float x, float w) {
+    precise float t = fma(x, w, s);
+    precise float d = s - t;
+    precise float e = abs(s) <= abs(t) ? s - (t + d) : (s - d) - t;
+    precise float updated = error + (e + fma(x, w, d));
+    error = updated;
+    scale = max(scale, abs(t));
+    s = t;
+}
+
 // Reuse a single 2:1 phase along an interior column. The high and low
 // halves follow the paired eight-lane reduction used by CUDA and AVX2.
 void longFilter(int axis, int start, int taps, int first, int last, int lane, int localY) {
     vec4 w0 = weights4(axis, 0), w1 = weights4(axis, 4);
     vec4 w2 = weights4(axis, 8), w3 = weights4(axis, 12);
     vec2 tail = vec2(pc.down.v[axis].weight[16], pc.down.v[axis].weight[17]);
+    bool reduced = !wideFma && pc.bits != 32 && taps >= 12 && nativeFma();
     for (int r = localY; r < last - first; r += 8) {
         int p = 13 * planeSize() + clamp(first + r, 0, 2 * pc.h - 1) * 2 * pc.w + start;
         precise vec4 a = samples4(p) * w0;
@@ -47,6 +64,29 @@ void longFilter(int axis, int start, int taps, int first, int last, int lane, in
         }
         precise vec4 pairs = a + b;
         precise float head = (pairs.x + pairs.y) + (pairs.z + pairs.w);
+        if (reduced) {
+            float s = head, error = 0, scale = abs(head);
+            if (taps == 18) {
+                tailStep(s, error, scale, pc.d.v[p + 16], tail.x);
+                tailStep(s, error, scale, pc.d.v[p + 17], tail.y);
+            } else {
+                tailStep(s, error, scale, pc.d.v[p + 8], w2.x);
+                tailStep(s, error, scale, pc.d.v[p + 9], w2.y);
+                tailStep(s, error, scale, pc.d.v[p + 10], w2.z);
+                tailStep(s, error, scale, pc.d.v[p + 11], w2.w);
+                if (taps == 13) tailStep(s, error, scale, pc.d.v[p + 12], w3.x);
+            }
+            // 4096u^2 M also covers the FP64 reference rounding, the
+            // two round-to-nearest error bounds and a conservative
+            // floor for devices that flush subnormal results. Replay
+            // when the interval crosses a rounding boundary or zero.
+            precise float guard = max(scale, 2.117582368135751e-22) * 1.4551915228366852e-11;
+            precise float lo = s + (error - guard), hi = s + (error + guard);
+            if (floatBitsToUint(lo) == floatBitsToUint(hi)) {
+                filtered[r * 32 + lane] = lo;
+                continue;
+            }
+        }
         precise double sum = head;
         if (taps == 18) {
             sum = fma(double(pc.d.v[p + 16]), double(tail.x), sum);

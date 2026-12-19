@@ -101,22 +101,38 @@ Fit fit(dvec4 moments, dvec2 mu, double variance) {
     return Fit(e / (variance + 1e-9LF), vz, cov * inv, m.x);
 }
 
-// The two blurred guides only affect an accurate sharp fit. Compute their
-// moments and the selected cross term after the sharp tests have passed.
-double blurGate(ivec2 g, int n, dvec2 mu, double variance, Fit best, int index) {
-    dvec4 a = dvec4(0), b = dvec4(0);
-    double product = 0.0LF;
+struct Winner {
+    dvec2 mu;
+    double variance;
+    Fit best;
+    int index;
+};
+
+// Work across columns as in CUDA's competing fit. All participating
+// lanes build two soft guides and three possible sharp/soft products.
+// The horizontal sum supplies each winner with its clamped 5x5 patch.
+double blurGate(ivec2 g, bool accepted, Winner result) {
+    int n = planeSize();
+    dvec4 a = dvec4(0), b = dvec4(0), products = dvec4(0);
+    int x = clamp(g.x, 0, pc.w - 1);
     [[dont_unroll]] for (int r = -2; r <= 2; ++r) {
-        int row = clamp(g.y + r, 0, pc.h - 1) * pc.w;
-        [[dont_unroll]] for (int c = -2; c <= 2; ++c) {
-            int p = row + clamp(g.x + c, 0, pc.w - 1);
-            dvec2 uv = dvec2(pc.d.v[8 * n + p], pc.d.v[9 * n + p]);
-            double za = pc.d.v[20 * n + p], zb = pc.d.v[21 * n + p];
-            a += terms(za, uv);
-            b += terms(zb, uv);
-            product += double(pc.d.v[(17 + index) * n + p]) * (index == 2 ? zb : za);
-        }
+        int p = clamp(g.y + r, 0, pc.h - 1) * pc.w + x;
+        dvec2 uv = dvec2(pc.d.v[8 * n + p], pc.d.v[9 * n + p]);
+        double za = pc.d.v[20 * n + p], zb = pc.d.v[21 * n + p];
+        a += terms(za, uv);
+        b += terms(zb, uv);
+        dvec3 sharp = dvec3(pc.d.v[17 * n + p], pc.d.v[18 * n + p], pc.d.v[19 * n + p]);
+        products.xyz += sharp * dvec3(za, za, zb);
     }
+    a = sumFive(a);
+    b = sumFive(b);
+    products = sumFive(products);
+    if (!accepted) return 0.0LF;
+    dvec2 mu = result.mu;
+    double variance = result.variance;
+    Fit best = result.best;
+    int index = result.index;
+    double product = index == 0 ? products.x : (index == 1 ? products.y : products.z);
     double alternative = min(fit(a, mu, variance).error, fit(b, mu, variance).error);
     double gate = clamp((alternative - best.error - 0.002LF) / 0.012LF, 0.0LF, 1.0LF);
     if (gate <= 0) return 0.0LF;
@@ -131,64 +147,12 @@ double blurGate(ivec2 g, int n, dvec2 mu, double variance, Fit best, int index) 
                 * clamp((tolerance - best.error) / (0.8LF * tolerance), 0.0LF, 1.0LF);
 }
 
-void main() {
+// The selector uses full-precision moments even when the affine path
+// rejected other windows in this subgroup.
+bool selectModel(ivec2 g, int count, dvec4 chroma, dvec4 area,
+                 dvec4 triangle, dvec4 cubic, out Winner result) {
     int n = planeSize();
-    uint tid = rowIndex();
-    int lane = int(tid & 31u);
-    ivec2 g = ivec2(gl_WorkGroupID.xy) * ivec2(28, 4) + ivec2(lane - 2, int(tid >> 5));
-    bool requiredHere = lane >= 2 && lane < 30 && g.x < pc.w && g.y < pc.h && needsCoefficient(g);
-    // Halo lanes must contribute whenever a neighbor needs a fit. Small
-    // subgroups share LDS and must still reach the workgroup barriers.
-    if (shuffleRows() && (pc.flags & SPARSE) != 0u) {
-        if (subgroupBallot(requiredHere) == uvec4(0)) return;
-    }
-    dvec4 chroma = dvec4(0), area = dvec4(0), triangle = dvec4(0), cubic = dvec4(0);
     vec4 bounds = vec4(1e30);
-    int top = max(0, g.y - 2), bottom = min(pc.h - 1, g.y + 2);
-    if (g.x >= 0 && g.x < pc.w && g.y < pc.h) {
-        int pos = top * pc.w + g.x;
-        for (int y = top; y <= bottom; ++y, pos += pc.w)
-            addSample(chroma, area, triangle, cubic, bounds, pos, n);
-    }
-    chroma = sumFive(chroma);
-    area = sumFive(area);
-    triangle = sumFive(triangle);
-    cubic = sumFive(cubic);
-    bounds = minimumFive(bounds);
-    if (!requiredHere) return;
-
-    int p = pixelIndex(g, pc.w);
-    pc.d.v[26 * n + p] = bounds.x;
-    pc.d.v[27 * n + p] = -bounds.z;
-    pc.d.v[28 * n + p] = bounds.y;
-    pc.d.v[29 * n + p] = -bounds.w;
-    pc.d.v[30 * n + p] = max(-bounds.z - bounds.x, -bounds.w - bounds.y);
-    int count = (bottom - top + 1) * (min(pc.w - 1, g.x + 2) - max(0, g.x - 2) + 1);
-    double f = count == 25 ? 0.04LF : 1.0LF / double(count);
-    dvec2 mu = chroma.xy * f;
-    precise dvec2 vc = fma(chroma.zw, dvec2(f), -mu * mu);
-    double variance = max(0.0LF, vc.x) + max(0.0LF, vc.y);
-    double invC = 1.0LF / (variance + pc.eps);
-    // If no sharp predictor can explain 96% of the chroma variance
-    // the selector rejects every model. Keep a conservative guard on
-    // the cutoff and repeat all truncated border windows below.
-    double required = 0.958LF * variance - 4.5e-11LF;
-    dvec3 q;
-    bvec3 possible;
-    vec2 a = affine(area, mu, f, invC, required, q.x, possible.x);
-    vec2 b = affine(triangle, mu, f, invC, required, q.y, possible.y);
-    vec2 c = affine(cubic, mu, f, invC, required, q.z, possible.z);
-    double high = max(q.x, max(q.y, q.z));
-    double ratio = high > 1e-9LF ? min(q.x, min(q.y, q.z)) / high : 0.0LF;
-    double gain = (q.x + q.y + q.z) / 3.0LF * ratio * (variance / (variance + double(pc.threshold) / 16.0LF));
-    pc.d.v[23 * n + p] = middle(a.x, b.x, c.x);
-    pc.d.v[24 * n + p] = middle(a.y, b.y, c.y);
-    pc.d.v[25 * n + p] = float(gain);
-    for (int k = 31; k <= 35; ++k) pc.d.v[k * n + p] = 0;
-
-    bool bounded = count == 25 && chroma.z + chroma.w <= 64.0LF;
-    if (bounded && (variance <= 9.5e-11LF || !any(possible))) return;
-
     // Affine uses a truncated footprint, while model competition repeats
     // border samples. Add only the missing samples to the same moments.
     if (count != 25) {
@@ -203,9 +167,9 @@ void main() {
             }
         }
     }
-    mu = chroma.xy / 25.0LF;
-    variance = (chroma.z + chroma.w) / 25.0LF - mu.x * mu.x - mu.y * mu.y;
-    if (variance <= 1e-10LF) return;
+    dvec2 mu = chroma.xy / 25.0LF;
+    double variance = (chroma.z + chroma.w) / 25.0LF - mu.x * mu.x - mu.y * mu.y;
+    if (variance <= 1e-10LF) return false;
     Fit best = fit(area, mu, variance);
     Fit linear = fit(triangle, mu, variance);
     int index = 0;
@@ -222,16 +186,161 @@ void main() {
     }
     // The final tolerance of the selected model is always stricter than
     // the initial 0.04 cutoff. Skip the 5x5 blur scan if it will zero out.
-    if (best.error >= (index == 1 ? 0.002LF : 0.035LF)) return;
+    if (best.error >= (index == 1 ? 0.002LF : 0.035LF)) return false;
+    result = Winner(mu, variance, best, index);
+    return true;
+}
+
+vec4 finishModel(Winner result, double gate, out float weight) {
+    dvec2 mu = result.mu;
+    double variance = result.variance;
+    Fit best = result.best;
+    weight = 0;
     double confidence = (1.0LF - best.error / 0.04LF) * min(1.0LF, variance / 0.001LF)
                         * min(1.0LF, best.variance / 0.0008LF);
-    confidence *= blurGate(g, n, mu, variance, best, index);
-    if (confidence <= 0) return;
+    confidence *= gate;
+    if (confidence <= 0) return vec4(0);
     dvec2 slope = confidence * best.slope;
     dvec2 intercept = confidence * (mu - best.mean * best.slope);
-    pc.d.v[31 * n + p] = float(confidence);
-    pc.d.v[32 * n + p] = float(slope.x);
-    pc.d.v[33 * n + p] = float(slope.y);
-    pc.d.v[34 * n + p] = float(intercept.x);
-    pc.d.v[35 * n + p] = float(intercept.y);
+    weight = float(confidence);
+    return vec4(slope, intercept);
+}
+
+// Only the affine predictor and conservative screen use compensated
+// column sums. With u = 2^-24, five FMA residuals cost < 32u^2 times
+// the sum of absolute products (see ProductSum in cuda_moments.cuh).
+// The horizontal sum stays FP64. Rebuild candidate windows entirely
+// in FP64 before the discrete model choice, even for numerical ties.
+struct Dot4 { vec4 sum, error; };
+
+void accumulate(inout Dot4 dot4, vec4 x, vec4 y) {
+    precise vec4 next = fma(x, y, dot4.sum);
+    precise vec4 d = dot4.sum - next;
+    precise vec4 e = mix((dot4.sum - d) - next, dot4.sum - (next + d),
+                         lessThanEqual(abs(dot4.sum), abs(next)));
+    precise vec4 error = dot4.error + (e + fma(x, y, d));
+    dot4.sum = next;
+    dot4.error = error;
+}
+
+dvec4 finish(Dot4 v) {
+    return dvec4(v.sum) + dvec4(v.error);
+}
+
+void reducedColumn(int pos, int n, out dvec4 chroma,
+                   out dvec4 area, out dvec4 triangle, out dvec4 cubic, out vec4 bounds) {
+    Dot4 u = Dot4(vec4(0), vec4(0)), a = u, b = u, c = u;
+    bounds = vec4(1e30);
+    [[dont_unroll]] for (int i = 0; i < 5; ++i, pos += pc.w) {
+        vec2 uv = vec2(pc.d.v[8 * n + pos], pc.d.v[9 * n + pos]);
+        bounds = min(bounds, vec4(uv, -uv));
+        accumulate(u, uv.xyxy, vec4(1, 1, uv));
+        float x = pc.d.v[17 * n + pos], y = pc.d.v[18 * n + pos], z = pc.d.v[19 * n + pos];
+        accumulate(a, vec4(x), vec4(1, x, uv));
+        accumulate(b, vec4(y), vec4(1, y, uv));
+        accumulate(c, vec4(z), vec4(1, z, uv));
+    }
+    chroma = finish(u);
+    area = finish(a);
+    triangle = finish(b);
+    cubic = finish(c);
+}
+
+bool writeAffine(int p, int count, dvec4 chroma, dvec4 area, dvec4 triangle, dvec4 cubic, vec4 bounds) {
+    int n = planeSize();
+    pc.d.v[26 * n + p] = bounds.x;
+    pc.d.v[27 * n + p] = -bounds.z;
+    pc.d.v[28 * n + p] = bounds.y;
+    pc.d.v[29 * n + p] = -bounds.w;
+    pc.d.v[30 * n + p] = max(-bounds.z - bounds.x, -bounds.w - bounds.y);
+    double f = count == 25 ? 0.04LF : 1.0LF / double(count);
+    dvec2 mu = chroma.xy * f;
+    precise dvec2 vc = fma(chroma.zw, dvec2(f), -mu * mu);
+    double variance = max(0.0LF, vc.x) + max(0.0LF, vc.y);
+    double invC = 1.0LF / (variance + pc.eps);
+    // A sharp model passes only below its final tolerance T, hence
+    // power / (vz + 1e-6) > (1 - T) * variance - T * 1e-9.
+    // At RMS <= 1.6 the compensated moment error moves each covariance
+    // or variance by < 1e-12. Relax both thresholds by 0.002 * variance
+    // plus 5e-12 and replay truncated or unbounded windows.
+    double required = 0.963LF * variance - 4.0e-11LF;
+    double linearRequired = 0.996LF * variance - 7.0e-12LF;
+    dvec3 q;
+    bvec3 possible;
+    vec2 a = affine(area, mu, f, invC, required, q.x, possible.x);
+    vec2 b = affine(triangle, mu, f, invC, linearRequired, q.y, possible.y);
+    vec2 c = affine(cubic, mu, f, invC, required, q.z, possible.z);
+    double high = max(q.x, max(q.y, q.z));
+    double ratio = high > 1e-9LF ? min(q.x, min(q.y, q.z)) / high : 0.0LF;
+    double gain = (q.x + q.y + q.z) / 3.0LF * ratio * (variance / (variance + double(pc.threshold) / 16.0LF));
+    pc.d.v[23 * n + p] = middle(a.x, b.x, c.x);
+    pc.d.v[24 * n + p] = middle(a.y, b.y, c.y);
+    pc.d.v[25 * n + p] = float(gain);
+
+    bool bounded = count == 25 && chroma.z + chroma.w <= 64.0LF;
+    return !bounded || (variance > 9.5e-11LF && any(possible));
+}
+
+void main() {
+    int n = planeSize();
+    uint tid = rowIndex();
+    int lane = int(tid & 31u);
+    ivec2 g = ivec2(gl_WorkGroupID.xy) * ivec2(28, 4) + ivec2(lane - 2, int(tid >> 5));
+    bool requiredHere = lane >= 2 && lane < 30 && g.x < pc.w && g.y < pc.h && needsCoefficient(g);
+    // Halo lanes must contribute whenever a neighbor needs a fit. Small
+    // subgroups share LDS and must still reach the workgroup barriers.
+    if (shuffleRows() && (pc.flags & SPARSE) != 0u) {
+        if (subgroupBallot(requiredHere) == uvec4(0)) return;
+    }
+    int p = pixelIndex(g, pc.w);
+    bool inside = g.x >= 0 && g.x < pc.w && g.y < pc.h;
+    int top = max(0, g.y - 2), bottom = min(pc.h - 1, g.y + 2);
+    int count = (bottom - top + 1) * (min(pc.w - 1, g.x + 2) - max(0, g.x - 2) + 1);
+    // A truncated border requires a full fit. Skip the approximation
+    // there so every reduced column has exactly five samples.
+    bool border = inside && (bottom - top != 4 || g.x < 2 || g.x + 2 >= pc.w);
+    bool reduced = pc.bits != 32 && pc.eps >= 1e-6LF && shuffleRows() && nativeFma()
+                && subgroupBallot(border) == uvec4(0);
+    dvec4 chroma, area, triangle, cubic;
+    bool compete = false;
+    // Every lane, including halo columns, participates in either one
+    // exact pass or an affine approximation with one exact replay.
+    [[dont_unroll]] for (int pass = 0; pass < 2; ++pass) {
+        bool fast = pass == 0 && reduced;
+        chroma = area = triangle = cubic = dvec4(0);
+        vec4 bounds = vec4(1e30);
+        if (inside) {
+            int pos = top * pc.w + g.x;
+            if (fast) {
+                reducedColumn(pos, n, chroma, area, triangle, cubic, bounds);
+            } else {
+                for (int y = top; y <= bottom; ++y, pos += pc.w)
+                    addSample(chroma, area, triangle, cubic, bounds, pos, n);
+            }
+        }
+        chroma = sumFive(chroma);
+        area = sumFive(area);
+        triangle = sumFive(triangle);
+        cubic = sumFive(cubic);
+        if (pass != 0) break;
+        bounds = minimumFive(bounds);
+        compete = requiredHere && writeAffine(p, count, chroma, area, triangle, cubic, bounds);
+        if (!fast || subgroupBallot(compete) == uvec4(0)) break;
+    }
+    // Keep halo lanes alive until the final horizontal reduction.
+    Winner result;
+    bool accepted = compete && selectModel(g, count, chroma, area, triangle, cubic, result);
+    double gate = 0;
+    if (!shuffleRows() || subgroupBallot(accepted) != uvec4(0))
+        gate = blurGate(g, accepted, result);
+    if (!requiredHere) return;
+    float weight = 0;
+    vec4 model = vec4(0);
+    if (accepted)
+        model = finishModel(result, gate, weight);
+    pc.d.v[31 * n + p] = weight;
+    pc.d.v[32 * n + p] = model.x;
+    pc.d.v[33 * n + p] = model.y;
+    pc.d.v[34 * n + p] = model.z;
+    pc.d.v[35 * n + p] = model.w;
 }
