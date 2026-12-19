@@ -46,10 +46,13 @@ inline bool fitPatch(const Moments &a, float *out) {
         }
     }
     if (best.error >= 0.04) return false;
+    // Select by value. With MSVC headers, nvcc can lower std::clamp's
+    // reference result to a stack lookup for each of the three gates.
+    auto unit = [](double x) { return x < 0.0 ? 0.0 : (x > 1.0 ? 1.0 : x); };
     double g = (1 - best.error / 0.04) * std::min(1.0, vc / 0.001) * std::min(1.0, best.variance / 0.0008);
     if constexpr (N == 5) {
         const double alternative = std::min(fit(3).error, fit(4).error);
-        g *= std::clamp((alternative - best.error - 0.002) / 0.012, 0.0, 1.0);
+        g *= unit((alternative - best.error - 0.002) / 0.012);
     }
     if constexpr (Fallback) {
         if (g <= 0) return false;
@@ -64,11 +67,11 @@ inline bool fitPatch(const Moments &a, float *out) {
         const double dot =
             (a[i + 2] / 25 - mu * ms) * best.au + (a[i + 3] / 25 - mv * ms) * best.av - hs * norm;
         const double blur = dot / (orth * norm + 1e-8);
-        g *= std::clamp((0.23 - blur) / 0.16, 0.0, 1.0);
+        g *= unit((0.23 - blur) / 0.16);
         // Guide 1 uses a triangle filter that can also match soft chroma,
         // so require a closer fit before trusting it.
         const double tol = index == 1 ? 0.002 : 0.035;
-        g *= std::clamp((tol - best.error) / (0.8 * tol), 0.0, 1.0);
+        g *= unit((tol - best.error) / (0.8 * tol));
     }
     if (g <= 0) return false;
     out[0] = float(g);

@@ -69,6 +69,17 @@ def check_binary(plugin, tools):
         expected = [f".{arch}.cubin" for arch in ARCHS] + [f".{ARCHS[-1]}.ptx"]
         if not all(image in images for image in expected):
             raise RuntimeError("Incomplete CUDA fat binary")
+        # Host headers can change device code generation. Check the shipped
+        # kernels on both platforms, including stack slots for references
+        # that ptxas does not count as register spills.
+        resources = subprocess.check_output([tool, "--dump-resource-usage", plugin], text=True)
+        entries = re.findall(r"Function (\S+):\s+REG:\d+ STACK:(\d+) SHARED:\d+ LOCAL:(\d+)", resources)
+        if not entries:
+            raise RuntimeError("Missing CUDA kernel resource statistics")
+        for kernel, stack, local in entries:
+            if int(stack) or int(local):
+                raise RuntimeError(f"{kernel} uses {stack} stack and {local} local bytes")
+        print(f"Checked {len(entries)} CUDA kernels for stack and local memory", flush=True)
 
 
 def main():

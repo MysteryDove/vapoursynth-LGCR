@@ -39,9 +39,12 @@ LGCR_FIELD_INLINE float fringeField(const View &f, int x, int y, bool vertical, 
     // Sample outside the fit. A compact stroke on a uniform background
     // provides no independent edges to corroborate a displacement.
     float sum = 0, energy = 0;
+    // Return the index by value so unrolling the perimeter walk does
+    // not materialize std::clamp references in CUDA local memory.
+    auto bound = [](int i, int size) { return i < 0 ? 0 : (i >= size ? size - 1 : i); };
     auto sample = [&](int dx, int dy) {
-        const int i = std::clamp(x + dx, 0, f.width - 1);
-        const int j = std::clamp(y + dy, 0, f.height - 1);
+        const int i = bound(x + dx, f.width);
+        const int j = bound(y + dy, f.height);
         const float v = f.y[j * f.py + i];
         sum += v;
         energy += v * v;
