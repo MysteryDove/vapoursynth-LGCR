@@ -49,7 +49,7 @@ To keep the previous guided Lanczos3 default, use `core.lgcr.Recon(src, algo=2)`
 | `width`, `height` | Input size | Resize luma and chroma together, e.g. `width=3840, height=2160`. |
 | `loc` | Frame metadata | Fix shifted color with `"left"` or `"center"`. Keep `_ChromaLocation` for top or bottom siting. |
 | `bm` | `False` | Denoise chroma using similar patches. See the edge mask below to protect detail. |
-| `backend` | `"cpu"` | Use `"cuda"` on a CUDA build for same-size 4:2:0 with Algo 7/8, Spline36 and positive strength. |
+| `backend` | `"cpu"` | Choose `"cuda"` or `"vulkan"` for same-size 4:2:0 with Algo 7/8, Spline36 and positive strength. |
 
 <details>
 <summary>Protect edges when using BM</summary>
@@ -172,11 +172,8 @@ count and respects `_SceneChangePrev` and `_SceneChangeNext`. It accepts Recon's
 Algo 2 also accepts `sratio`, `sdb`, `gsigma` and `ridge`. On 7/8, `fringe` and
 `fringebp` work as above.
 
-`core.lgcr.TRecon(src, algo=7, backend="cuda")` runs reconstruction, motion search
-and blending on the GPU for same-size 4:2:0 with Spline36. Algo 8 also works.
-R81 GPU clips stay resident with adaptive or fixed BP, or `bp=0`. Upload once
-with `src.std.GPUUpload()` and call `.std.GPUDownload()` when a CPU filter needs the output.
-Classic uses frame memory automatically when available.
+`core.lgcr.TRecon(src, algo=7, backend="vulkan")` runs reconstruction, motion search
+and blending on the GPU. Algo 8 and `backend="cuda"` work under the same conditions as Recon.
 
 </details>
 
@@ -189,8 +186,15 @@ meson setup build -Dtests=false
 meson compile -C build
 ```
 
-On Linux, add `-Dcuda=true` to `meson setup` for CUDA. For R81 GPU clips, install
-the Vulkan headers and add `-Dgpu_io=true`. Use `-Dsimd=scalar` on x86 CPUs without AVX2.
+Add `-Dvulkan=true` (Vulkan headers and glslang) or `-Dcuda=true` (Linux) to
+`meson setup`. Both can be enabled together. Vulkan needs a 1.2 compute device
+with FP64, buffer device addresses, subgroup operations and 8/16-bit storage.
+Use `-Dsimd=scalar` on x86 CPUs without AVX2.
+
+Both backends detect Classic frame memory automatically. For R81 GPU clips, add
+`-Dgpu_io=true` and install Vulkan headers. Upload once with `src.std.GPUUpload()`.
+Recon and TRecon stay resident with adaptive or fixed BP, or `bp=0`.
+Call `.std.GPUDownload()` when a CPU filter needs the output.
 
 ## Paper and evaluation
 

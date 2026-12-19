@@ -140,7 +140,7 @@ def test_validation():
         dict(trad=-1), dict(trad=9), dict(tsearch=-1), dict(tsearch=65),
         dict(tsad=0), dict(tsad=float("nan")), dict(tsad=float("inf")),
         dict(algo=6, bpkernel="mix"), dict(algo=2, backend="cuda"),
-        dict(algo=8, backend="vulkan"), dict(algo=7, strength=float("nan")),
+        dict(algo=6, backend="vulkan"), dict(algo=7, strength=float("nan")),
     ]:
         try:
             core.lgcr.TRecon(clip, **opts)

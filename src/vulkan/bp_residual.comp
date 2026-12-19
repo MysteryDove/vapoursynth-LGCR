@@ -1,0 +1,102 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "bp.glsl"
+
+layout(local_size_x = 32, local_size_y = 4) in;
+
+// Each row spans 64 output pixels and up to ten halo columns. Splitting
+// the two phases keeps adjacent horizontal work items contiguous in LDS.
+shared float columns[4][2][74];
+
+shared float tapRows[4][12];
+
+vec2 predict(int kernel, int taps) {
+    BPAxis ax = pc.axes.v[4*kernel], ay = pc.axes.v[4*kernel+1];
+    int t = int(gl_LocalInvocationIndex), plane = t / 64;
+    int y0 = 4*int(gl_WorkGroupID.y);
+    if (t < taps*4) {
+        int r = t/taps, j = t%taps;
+        tapRows[r][j] = pc.weights.v[ay.offset + min(y0+r, pc.h-1)*taps + j];
+    }
+    barrier();
+    // Four vertically adjacent windows share all but six rows. Plane
+    // groups work in parallel and exchange UV through shared memory.
+    for (int i = t % 64; i < 64 + taps - 2; i += 64) {
+        int x = clamp(64*int(gl_WorkGroupID.x) + ax.start + i, 0, 2*pc.w - 1);
+        vec4 a = vec4(0);
+        for (int j = 0; j < taps + 6; ++j) {
+            int y = clamp(2*y0 + ay.start + j, 0, 2*pc.h - 1);
+            float p = pc.d.v[(4*pc.h*plane + 2*y)*pc.w + x];
+            if (j < taps) a.x = fma(tapRows[0][j], p, a.x);
+            if (j >= 2 && j < taps + 2) a.y = fma(tapRows[1][j-2], p, a.y);
+            if (j >= 4 && j < taps + 4) a.z = fma(tapRows[2][j-4], p, a.z);
+            if (j >= 6) a.w = fma(tapRows[3][j-6], p, a.w);
+        }
+        int slot = i/2 + (i & 1)*37;
+        columns[0][plane][slot] = a.x;
+        columns[1][plane][slot] = a.y;
+        columns[2][plane][slot] = a.z;
+        columns[3][plane][slot] = a.w;
+    }
+    barrier();
+
+    int x = min(int(gl_GlobalInvocationID.x), pc.w - 1);
+    int phase = x >= taps && x + taps < pc.w ? pc.w/2 : x;
+    int wx = ax.offset + phase*taps;
+    vec2 prediction = vec2(0);
+    int row = int(gl_LocalInvocationID.y);
+    for (int j = 0; j < taps; ++j) {
+        int slot = int(gl_LocalInvocationID.x) + j/2 + (j & 1)*37;
+        vec2 p = vec2(columns[row][0][slot], columns[row][1][slot]);
+        prediction = fma(vec2(pc.weights.v[wx+j]), p, prediction);
+    }
+    barrier();
+    return prediction;
+}
+
+// Both chroma components share one gain. Keep this in sync with bp_gain.h.
+float residualGain(int x, int y, vec2 c, vec2 delta) {
+    int i = y*pc.w + x;
+    vec2 l = readObserved(x == 0 ? i : i-1);
+    vec2 r = readObserved(x+1 == pc.w ? i : i+1);
+    vec2 t = readObserved(y == 0 ? i : i-pc.w);
+    vec2 b = readObserved(y+1 == pc.h ? i : i+pc.w);
+    vec2 dx = r-l, dy = b-t;
+    float edge = dot(dx, dx) + dot(dy, dy);
+    float error = dot(delta, delta);
+    float prior = pc.d.v[10*pc.w*pc.h + i];
+    vec2 lap = (c-l) + (c-r) + (c-t) + (c-b);
+    float bend = dot(lap, lap);
+    float gain;
+    if ((pc.flags & LOCAL_GAIN) != 0) {
+        float reliable = edge + 0.000064;
+        float impulse = min(1.0, 3*reliable/(reliable + 0.5*bend));
+        gain = edge/(edge + 8*error + 0.000064) * (0.0049/(0.0049 + error + 12*prior)) * impulse;
+    } else {
+        gain = edge/(edge + 32*error + 0.000064) * (0.0016/(0.0016 + error + 16*prior));
+    }
+    if ((pc.flags & BLEED) != 0) {
+        float opposite = min(0.0, dot(delta, lap)) * max(0.0, 1 - 2*pc.stats.v[0]);
+        float leak = delta.x*lap.y - delta.y*lap.x;
+        gain *= 1 - min(1.0, (0.35*opposite*opposite + 0.18*leak*leak)/(error*bend + 1e-10));
+    }
+    return gain;
+}
+
+void main() {
+    if (pc.stats.v[2] <= 0) return;
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    int i = y*pc.w + x;
+    vec2 c = readObserved(min(y, pc.h-1)*pc.w + min(x, pc.w-1));
+    vec2 delta = vec2(0);
+    vec3 weight = bpMixture();
+    for (int k = 0; k < 3; ++k) {
+        if (weight[k] <= 0) continue;
+        vec2 p = k == 1 ? predict(k, 12) : predict(k, 4);
+        delta = fma(vec2(weight[k]), c - p, delta);
+    }
+    if (x >= pc.w || y >= pc.h) return;
+    if ((pc.flags & ATTENUATE) != 0) delta *= residualGain(x, y, c, delta);
+    pc.d.v[11*pc.w*pc.h+i] = delta.x;
+    pc.d.v[12*pc.w*pc.h+i] = delta.y;
+}

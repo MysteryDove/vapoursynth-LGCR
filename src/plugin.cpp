@@ -1,6 +1,9 @@
 #include "lgcr.h"
 #include "fringe.h"
 #include "temporal.h"
+#if LGCR_ENABLE_CUDA
+#include "gpu_io.h"
+#endif
 
 #include <atomic>
 #include <cassert>
@@ -238,11 +241,38 @@ void lgcr::applyFrameChromaSiting(LGCRData &d, const VSVideoFormat *fmt,
     chromaSiting(d.shiftX, d.shiftY, d.locSet, fmt, frame, vsapi);
 }
 
+#if LGCR_ENABLE_CUDA || LGCR_ENABLE_VULKAN
+BPEstimate lgcr::initialModel(const LGCRData &d, const VSFrame *frame, const VSAPI *api) {
+    if (!d.bp || d.bpKernel == BPKernel::Adaptive) return {};
+    Plane y, u, v;
+    if (d.needsHostEstimate()) {
+        const auto *fmt = &d.viIn->format;
+        readInputPlane(y, frame, 0, d.outW, d.outH, fmt, api);
+        readInputPlane(u, frame, 1, d.outW / 2, d.outH / 2, fmt, api);
+        readInputPlane(v, frame, 2, d.outW / 2, d.outH / 2, fmt, api);
+    }
+    return estimateDegradation(d, y, u, v);
+}
+#endif
+
 // A 4:2:0 source can carry properties from an earlier reconstruction.
 // An isolated cut or trad=0 returns this spatial frame without a fusion pass.
-static VSMap *spatialProps(VSFrame *dst, const VSAPI *api) {
+VSMap *lgcr::spatialProps(VSFrame *dst, const VSAPI *api) {
     auto *props = api->getFramePropertiesRW(dst);
-    for (const char *key : {"_ChromaLocation", "_LGCR_temporal_cuda", "_LGCR_temporal_refs",
+    // A previous profile can contain shader times for passes this frame
+    // skips. Clear the old diagnostics before recording the next pipeline.
+    if (api->mapNumElements(props, "_LGCR_total_us") > 0) {
+        for (int i = api->mapNumKeys(props) - 1; i >= 0; --i) {
+            const char *key = api->mapGetKey(props, i);
+            if (std::strncmp(key, "_LGCR_", 6) == 0)
+                api->mapDeleteKey(props, std::string(key).c_str());
+        }
+        api->mapDeleteKey(props, "_ChromaLocation");
+        return props;
+    }
+    for (const char *key : {"_ChromaLocation", "_LGCR_temporal_cuda", "_LGCR_temporal_vulkan",
+                            "_LGCR_cuda_pipeline", "_LGCR_vulkan_pipeline", "_LGCR_bp_cuda",
+                            "_LGCR_bp_vulkan", "_LGCR_gpu_io", "_LGCR_gpu_async", "_LGCR_temporal_refs",
                             "_LGCR_spatial_misses", "_LGCR_bp_lanczos", "_LGCR_bp_triangle",
                             "_LGCR_bp_confidence"})
         api->mapDeleteKey(props, key);
@@ -286,7 +316,7 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
 
     const VSFrame *src = nullptr;
 #ifdef LGCR_GPU_IO
-    if (d->resident) {
+    if (d->resident && d->cudaV4) {
         char message[512] = {};
         src = vsapi->getVulkanAPI()->getExportableFrameFilter(n, d->node, frameCtx, message, sizeof(message));
         if (!src) {
@@ -296,6 +326,10 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
     } else
 #endif
         src = vsapi->getFrameFilter(n, d->node, frameCtx);
+#if LGCR_ENABLE_VULKAN
+    if (d->vulkan)
+        return processVulkan(*d->vulkan, n, src, nullptr, frameCtx, vsapi, profile);
+#endif
     const VSVideoFormat *fmt = vsapi->getVideoFrameFormat(src);
 
     // H.273 chroma siting from frame props, unless loc= was given explicitly.
@@ -326,11 +360,7 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
             result = vsapi->getVulkanAPI()->newGPUVideoFrame(&d->viOut.format, sw, sh, src, core);
         else
 #endif
-        {
-            const VSFrame *planes[] = {src, nullptr, nullptr};
-            const int ids[3] = {};
-            result = vsapi->newVideoFrame2(&d->viOut.format, sw, sh, planes, ids, src, core);
-        }
+            result = newChromaFrame(d->viOut, src, core, vsapi);
         bool async = false;
         if (!result || !reconstructCuda(*d, src, result, vsapi, core, model, async)) {
             if (result) vsapi->freeFrame(result);
@@ -1056,7 +1086,7 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
         if (err) d->tsearch = 6;
         d->tsad = read("tsad", .02);
         const float sad = static_cast<float>(d->tsad);
-        if (d->viIn->numFrames < 1 || d->trad < 0 || d->trad > 8 ||
+        if (d->viIn->numFrames < 1 || d->trad < 0 || d->trad > TemporalWindow::maxRadius ||
             d->tsearch < 0 || d->tsearch > 64 || sad <= 0 ||
             !std::isnormal(sad * sad)) {
             fail("TRecon: known frame count, trad=0..8, tsearch=0..64 and tsad>0 required");
@@ -1110,11 +1140,18 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
     d->adaptiveBP = flag("abp", v4);
     const char *name = vsapi->mapGetData(in, "backend", 0, &err);
     const std::string backend = err ? "cpu" : std::string(name, vsapi->mapGetDataSize(in, "backend", 0, nullptr));
-    if (backend == "vulkan") {
-        fail("LGCR: the Vulkan compute backend is reserved and not yet implemented");
+    const bool vulkan = backend == "vulkan";
+    if (vulkan && !v4) {
+        fail("LGCR: Vulkan requires algo=7 or 8");
         return;
     }
-    if (backend != "cpu" && backend != "cuda") {
+#if !LGCR_ENABLE_VULKAN
+    if (vulkan) {
+        fail("LGCR: Vulkan requested without Vulkan support (build with -Dvulkan=true)");
+        return;
+    }
+#endif
+    if (backend != "cpu" && backend != "cuda" && !vulkan) {
         fail("LGCR: backend must be cpu, cuda or vulkan");
         return;
     }
@@ -1126,7 +1163,7 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
         }
         d->cudaV4 = makeCudaV4();
 #else
-        fail("LGCR: CUDA requested on a CPU-only build");
+        fail("LGCR: CUDA requested without CUDA support (build with -Dcuda=true)");
         return;
 #endif
     }
@@ -1189,10 +1226,11 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
         fail("LGCR: experimental fringe correction requires algo=7 or 8, same-size 420 and strength>0");
         return;
     }
-    if (d->cudaV4 && (d->kernel != Kernel::Spline36 || !d->area || !d->soft || !d->fallback ||
+    if ((d->cudaV4 || vulkan) && (d->kernel != Kernel::Spline36 || !d->area || !d->soft || !d->fallback ||
                       !d->texture || d->strength <= 0 || fmt->subSamplingW != 1 ||
                       fmt->subSamplingH != 1 || d->outW != d->viIn->width || d->outH != d->viIn->height)) {
-        fail("LGCR: backend='cuda' requires same-size 420 algo 7 or 8 with Spline36, strength>0");
+        fail(vulkan ? "LGCR: backend='vulkan' requires same-size 420 algo 7 or 8 with Spline36, strength>0"
+                    : "LGCR: backend='cuda' requires same-size 420 algo 7 or 8 with Spline36, strength>0");
         return;
     }
     // Keep the published selector reproducible for scripts that explicitly
@@ -1213,14 +1251,33 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
         return;
     }
     if (d->resident) {
-        if (!d->cudaV4 || d->needsHostEstimate()) {
-            fail("LGCR: GPU frames require backend='cuda' with adaptive or fixed BP or bp=0");
+        if ((!d->cudaV4 && !vulkan) || d->needsHostEstimate()) {
+            fail("LGCR: GPU frames require backend='cuda' or 'vulkan' with adaptive or fixed BP or bp=0");
             return;
         }
     }
 #endif
-    // Host CUDA keeps its reconstructed neighbors in a small device cache.
+    // Host GPU filters keep reconstructed neighbors in a small device cache.
     // With R81 the core already caches resident 4:4:4 frames for us.
+    std::shared_ptr<VulkanBackend> vkTemporal;
+#if LGCR_ENABLE_VULKAN
+    if (vulkan) {
+        try {
+            if (fuse) {
+                vkTemporal = makeVulkanBackend(*d, core, vsapi, true);
+                if (!d->resident) {
+                    createTemporalFilter(out, d->node, *d, profilingEnabled(), core, vsapi, {},
+                                         std::move(vkTemporal));
+                    return;
+                }
+            }
+            d->vulkan = makeVulkanBackend(*d, core, vsapi, false);
+        } catch (const std::exception &e) {
+            fail((std::string("LGCR Vulkan: ") + e.what()).c_str());
+            return;
+        }
+    }
+#endif
     std::shared_ptr<CudaTemporal> gpu;
 #if LGCR_ENABLE_CUDA
     if (fuse && d->cudaV4) {
@@ -1263,7 +1320,8 @@ static void VS_CC lgcrCreate(const VSMap *in, VSMap *out, void *, VSCore *core,
         // leaving the core free to shrink the cache under memory pressure.
         if (data->resident)
             vsapi->setCacheOptions(spatial, 0, std::min(2 * data->trad + 5, data->viOut.numFrames), -1);
-        createTemporalFilter(out, spatial, *data, profilingEnabled(), core, vsapi, std::move(gpu));
+        createTemporalFilter(out, spatial, *data, profilingEnabled(), core, vsapi, std::move(gpu),
+                             std::move(vkTemporal));
         return;
     }
     vsapi->createVideoFilter(out, temporal ? "TRecon" : "LGCR", &data->viOut, lgcrGetFrame, lgcrFree,

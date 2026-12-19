@@ -1,0 +1,142 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "spatial.glsl"
+
+layout(local_size_x = 32, local_size_y = 8) in;
+
+// Sliding by two rows between adjacent LR centers gives a maximum of
+// 2*(32-1)+18 input rows. The temporary horizontal image stays on chip.
+shared float filtered[80 * 32];
+
+vec4 weights4(int index, int k) {
+    return vec4(pc.down.v[index].weight[k], pc.down.v[index].weight[k + 1],
+                pc.down.v[index].weight[k + 2], pc.down.v[index].weight[k + 3]);
+}
+
+vec4 samples4(int p) {
+    return vec4(pc.d.v[p], pc.d.v[p + 1], pc.d.v[p + 2], pc.d.v[p + 3]);
+}
+
+// Reuse a single 2:1 phase along an interior column. The high and low
+// halves follow the paired eight-lane reduction used by CUDA and AVX2.
+void longFilter(int axis, int start, int taps, int first, int last, int lane, int localY) {
+    vec4 w0 = weights4(axis, 0), w1 = weights4(axis, 4);
+    vec4 w2 = weights4(axis, 8), w3 = weights4(axis, 12);
+    vec2 tail = vec2(pc.down.v[axis].weight[16], pc.down.v[axis].weight[17]);
+    for (int r = localY; r < last - first; r += 8) {
+        int p = 13 * planeSize() + clamp(first + r, 0, 2 * pc.h - 1) * 2 * pc.w + start;
+        precise vec4 a = samples4(p) * w0;
+        precise vec4 b = samples4(p + 4) * w1;
+        if (taps == 18) {
+            a = fma(samples4(p + 8), w2, a);
+            b = fma(samples4(p + 12), w3, b);
+        }
+        precise vec4 pairs = a + b;
+        precise float head = (pairs.x + pairs.y) + (pairs.z + pairs.w);
+        precise double sum = head;
+        if (taps == 18) {
+            sum = fma(double(pc.d.v[p + 16]), double(tail.x), sum);
+            sum = fma(double(pc.d.v[p + 17]), double(tail.y), sum);
+        } else if (taps >= 12) {
+            sum = fma(double(pc.d.v[p + 8]), double(w2.x), sum);
+            sum = fma(double(pc.d.v[p + 9]), double(w2.y), sum);
+            sum = fma(double(pc.d.v[p + 10]), double(w2.z), sum);
+            sum = fma(double(pc.d.v[p + 11]), double(w2.w), sum);
+            if (taps == 13) sum = fma(double(pc.d.v[p + 12]), double(w3.x), sum);
+        }
+        filtered[r * 32 + lane] = float(sum);
+    }
+}
+
+float horizontal(int axis, int start, int taps, int row) {
+    int width = 2 * pc.w;
+    int base = 13 * planeSize() + clamp(row, 0, 2 * pc.h - 1) * width;
+    // Integer samples lie on a 2^-39 grid. Split on 2^-18 so both
+    // halves of the short area stencil are exact in FP32 (cuda_v4.cuh).
+    if (pc.bits != 32 && taps <= 3 && start >= 0 && start + taps <= width) {
+        int p = base + start;
+        float a = pc.d.v[p], b = pc.d.v[p + 1];
+        if (taps == 2) return (a + b) * 0.5;
+        vec3 v = vec3(a, b, pc.d.v[p + 2]);
+        if (max(v.x, max(v.y, v.z)) <= 8) {
+            precise vec3 high = (v + 48) - 48;
+            precise vec3 low = v - high;
+            precise float result = (high.x + high.z + 2 * high.y) + (low.x + low.z + 2 * low.y);
+            return result * 0.25;
+        }
+    }
+    precise double sum = 0.0LF;
+    for (int k = 0; k < taps; ++k) {
+        int p = base + clamp(start + k, 0, width - 1);
+        sum = fma(double(pc.down.v[axis].weight[k]), double(pc.d.v[p]), sum);
+    }
+    return float(sum);
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int lane = int(gl_LocalInvocationID.x);
+    int localY = int(gl_LocalInvocationID.y);
+    int y0 = int(gl_WorkGroupID.y) * 32;
+    int end = min(y0 + 32, pc.h);
+    int guide = int(gl_WorkGroupID.z);
+    // Expand the detail footprint to cover Spline36, the 5x5 fit and
+    // mutual-support gradients. All five guides share this bound.
+    if (pc.stretch <= 4 && !activeTile(64, 64, 24)) return;
+    int ax = guide * (pc.w + pc.h);
+    int ay = ax + pc.w;
+    // At left siting the area and bilinear filters have identical
+    // horizontal support outside the first column. Share those samples.
+    bool pair = pc.sx == -0.5 && gl_WorkGroupID.x > 0 && pc.bits != 32 && guide < 2;
+    if (pair && guide == 1) return;
+    int first = pc.down.v[ay + y0].start;
+    int last = pc.down.v[ay + end - 1].start + pc.down.v[ay + end - 1].taps;
+    if (pair) {
+        int linear = ay + pc.w + pc.h;
+        first = min(first, pc.down.v[linear + y0].start);
+        last = max(last, pc.down.v[linear + end - 1].start + 4);
+    }
+    if (x < pc.w) {
+        int start = pc.down.v[ax + x].start;
+        int taps = pc.down.v[ax + x].taps;
+        // Every interior 2:1 stencil has the same phase. Broadcast the
+        // center record to all lanes and keep the border-specific taps.
+        int table = start >= 0 && start + taps < 2 * pc.w && pc.w >= 16 ? ax + pc.w / 2 : ax + x;
+        if (taps >= 8 && start >= 0 && start + taps <= 2 * pc.w)
+            longFilter(table, start, taps, first, last, lane, localY);
+        else
+            for (int r = localY; r < last - first; r += 8)
+                filtered[r * 32 + lane] = horizontal(table, start, taps, first + r);
+    }
+    barrier();
+    if (x >= pc.w) return;
+    for (int g = guide; g <= guide + int(pair); ++g) {
+        int table = g * (pc.w + pc.h) + pc.w;
+        // The interior phase repeats every two input rows. Use one
+        // table load per tap to advance four independent FMA chains.
+        if (y0 >= 8 && y0 + 40 <= pc.h) {
+            int base = (pc.down.v[table + y0].start - first + 2 * localY) * 32 + lane;
+            int taps = pc.down.v[table + y0].taps;
+            precise vec4 sums = vec4(0);
+            for (int k = 0; k < taps; ++k) {
+                int p = base + k * 32;
+                vec4 v = vec4(filtered[p], filtered[p + 512], filtered[p + 1024], filtered[p + 1536]);
+                sums = fma(vec4(pc.down.v[table + y0].weight[k]), v, sums);
+            }
+            int q = (17 + g) * planeSize() + (y0 + localY) * pc.w + x;
+            pc.d.v[q] = sums.x;
+            pc.d.v[q + 8 * pc.w] = sums.y;
+            pc.d.v[q + 16 * pc.w] = sums.z;
+            pc.d.v[q + 24 * pc.w] = sums.w;
+            continue;
+        }
+        for (int y = y0 + localY; y < end; y += 8) {
+            int start = pc.down.v[table + y].start - first;
+            int taps = pc.down.v[table + y].taps;
+            precise float sum = 0.0;
+            for (int k = 0; k < taps; ++k)
+                sum = fma(pc.down.v[table + y].weight[k], filtered[(start + k) * 32 + lane], sum);
+            pc.d.v[(17 + g) * planeSize() + y * pc.w + x] = sum;
+        }
+    }
+}

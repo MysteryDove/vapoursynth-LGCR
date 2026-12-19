@@ -27,6 +27,9 @@
 #ifndef LGCR_SUFFIX
 #define LGCR_SUFFIX ""
 #endif
+#ifndef LGCR_ENABLE_VULKAN
+#define LGCR_ENABLE_VULKAN 0
+#endif
 
 namespace lgcr {
 
@@ -125,8 +128,10 @@ struct BPEstimate {
 };
 
 struct CudaV4;
+struct VulkanBackend;
 struct LGCRData {
     std::shared_ptr<CudaV4> cudaV4;
+    std::shared_ptr<VulkanBackend> vulkan;
     bool resident = false;
     VSNode *node = nullptr;
     const VSVideoInfo *viIn = nullptr;
@@ -680,6 +685,8 @@ WeightTable buildWeights(int srcN, int dstN, Kernel k, double kp1, double kp2,
                          double support, double shift /* source units */);
 
 WeightTable softened(const WeightTable &aperture);
+VSMap *spatialProps(VSFrame *dst, const VSAPI *api);
+BPEstimate initialModel(const LGCRData &d, const VSFrame *frame, const VSAPI *api);
 void applyFrameChromaSiting(LGCRData &d, const VSVideoFormat *fmt, const VSFrame *frame, const VSAPI *api);
 #if LGCR_ENABLE_CUDA
 std::shared_ptr<CudaV4> makeCudaV4();

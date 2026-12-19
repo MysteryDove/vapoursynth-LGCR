@@ -2415,6 +2415,7 @@ void detailTransferImpl(const LGCRData *d, Plane &outU, Plane &outV,
 
     const bool sharedWorkset = workset && workset->outputWidth == ow &&
         workset->outputHeight == oh;
+    const bool directTensor = tensorSource || (gm.jxx.w == ow && gm.jxx.h == oh);
     const bool directMask = mask && maskW == ow && maskH == oh;
     std::vector<int> maskX;
     if (mask && !directMask && !sharedWorkset) {
@@ -2428,7 +2429,7 @@ void detailTransferImpl(const LGCRData *d, Plane &outU, Plane &outV,
     // boundaries as well as within each block. Fractions are loaded as-is.
     const auto &phaseX = bcx.phase2x;
     // Use the scalar coordinate guard for extreme tangent displacements.
-    const bool gather = (tensorSource || (gm.jxx.w == ow && gm.jxx.h == oh)) &&
+    const bool gather = directTensor &&
                         ow <= (1 << 23) && oh <= (1 << 23) && d->stretch < (1 << 28) &&
                         int64_t(dl.stride) * oh <= INT32_MAX;
     bool paired = phaseX.enabled && gather;
@@ -2455,15 +2456,13 @@ void detailTransferImpl(const LGCRData *d, Plane &outU, Plane &outV,
                 : std::min(maskH - 1, int(int64_t(oy) * maskH / oh));
             maskRow = mask + size_t(my) * maskW;
         }
-        // At matching luma resolution almost every tensor sample lands
-        // on a grid point. Keep the original interpolation at the far edges
-        // (fraction 1) and when the output changes size.
+        // At matching resolution even the last row and column are exact
+        // grid points. Interpolating there as a + (b - a) can erase a
+        // weak tensor next to a sharp edge and rotate the tangent.
         auto detailAt = [&](int ox) {
-            const int lx = blx.i0[ox];
-            const float fx = blx.f[ox];
             auto tensor = [&](const Plane &p) {
-                return fx == 0.f && lyf == 0.f ? p.row(lyi)[lx]
-                    : bilinearFast(p, lx, fx, lyi, lyf);
+                return directTensor ? p.row(oy - first)[ox]
+                    : bilinearFast(p, blx.i0[ox], blx.f[ox], lyi, lyf);
             };
             const float jxx = tensor(tensors.jxx), jxy = tensor(tensors.jxy), jyy = tensor(tensors.jyy);
             const TensorDirection direction = principalTensorDirection(jxx, jxy, jyy);

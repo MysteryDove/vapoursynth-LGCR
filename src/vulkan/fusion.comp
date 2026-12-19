@@ -1,0 +1,75 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LGCR_FUSION
+#include "temporal.glsl"
+
+layout(local_size_x=16, local_size_y=16) in;
+layout(constant_id=1) const int singlePair = 0;
+
+ivec2 unpackOffset(uint word) {
+    return ivec2(bitfieldExtract(int(word), 0, 16), bitfieldExtract(int(word), 16, 16));
+}
+
+void accumulate(int a, int b, float temporalWeight, ivec2 p, vec3 center, float scale,
+                inout vec2 delta, inout float weights) {
+    bool pair = a != b;
+    uvec2 left = pc.scratch.vectors[vectorIndex(a)];
+    uvec2 right = pc.scratch.vectors[vectorIndex(b)];
+    ivec2 d = unpackOffset(left.x), e = unpackOffset(right.x);
+    float conf = min(uintBitsToFloat(left.y), uintBitsToFloat(right.y));
+    if (conf < 0.05 || (pair && d != -e)) return;
+
+    // Ignore the outer block ring. A scene cut suppresses even strong
+    // local matches when the interior has too few reliable vectors.
+    ivec2 inner = max(ivec2(gl_NumWorkGroups.xy) - 2, ivec2(0));
+    int tested = inner.x * inner.y;
+    int matched = int(min(pc.scratch.matched[a], pc.scratch.matched[b]));
+    float miss = float(tested - matched) / float(tested + 16);
+    float weight = temporalWeight * clamp(1.5 - 7.0 * miss, 0.0, 1.0);
+    if (weight == 0.0) return;
+
+    vec3 l = readPixel(pc.frames.f[a + 1], p + d) - center;
+    vec3 r = pair ? readPixel(pc.frames.f[b + 1], p + e) - center : l;
+    float y = max(abs(l.x), abs(r.x));
+    vec2 uv = max(abs(l.yz), abs(r.yz)), diff = abs(l.yz - r.yz);
+    // A paired odd displacement provides the opposite 4:2:0 phase.
+    // A lone neighbor at a scene boundary receives half a vote.
+    bool odd = pair && ((d.x | d.y) & 1) != 0;
+    float q = scale * max(0.7 * y, max((odd ? 0.24 : 0.5) * max(uv.x, uv.y),
+                                       (odd ? 1.3 : 0.8) * max(diff.x, diff.y)));
+    float gate = max(0.0, 1.0 - (q * q) * (q * q));
+    float w = conf * weight * (pair ? 1.0 : 0.5) * (gate * gate);
+    delta = fma(vec2(w), l.yz + r.yz, delta);
+    weights += 2.0 * w;
+}
+
+void writeCode(uvec2 address, int pitch, ivec2 p, float value) {
+    int i = p.y * pitch + p.x;
+    if (storageBits() == 32) F32(address).v[i] = value;
+    else if (storageBits() == 8) U8(address).v[i] = uint8_t(value + 0.5);
+    else U16(address).v[i] = uint16_t(value + 0.5);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.width || p.y >= pc.height) return;
+    vec3 center = readPixel(pc.frames.f[0], p);
+    float scale = 1.0 / (codePeak() * min(0.03, pc.tolerance));
+    vec2 delta = vec2(0.0);
+    float weights = 0.0;
+    if (singlePair != 0) {
+        accumulate(0, 1, 0.5, p, center, scale, delta, weights);
+    } else {
+        for (int i = 0; i < pc.count;) {
+            int a = i++;
+            int distance = pc.frames.f[a + 1].distance;
+            int b = i < pc.count && pc.frames.f[i + 1].distance == distance ? i++ : a;
+            float weight = 1.0 - float(distance) / float(pc.radius + 1);
+            accumulate(a, b, weight, p, center, scale, delta, weights);
+        }
+    }
+    vec2 result = fma(delta, vec2(1.0 / (1.0 + weights)), center.yz);
+    TemporalFrame dst = pc.frames.f[17];
+    writeCode(dst.u, dst.su, p, result.x);
+    writeCode(dst.v, dst.sv, p, result.y);
+}

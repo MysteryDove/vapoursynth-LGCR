@@ -1,0 +1,21 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "spatial.glsl"
+#include "spatial_tensor.glsl"
+
+layout(local_size_x = 32, local_size_y = 8) in;
+shared uint rowBits[8];
+
+void main() {
+    int row = int(gl_LocalInvocationID.y);
+    if (gl_LocalInvocationID.x == 0) rowBits[row] = 0u;
+    vec3 m = tensorMoments();
+    precise float xx = m.x * (1.0 / 9.0);
+    precise float energy = fma(m.y, 1.0 / 9.0, xx);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x < 2 * pc.w && energy > pc.threshold)
+        atomicOr(rowBits[row], 1u << gl_LocalInvocationID.x);
+    barrier();
+    if (gl_LocalInvocationID.x == 0 && p.y < 2 * pc.h)
+        U32(pc.d).v[23 * planeSize() + p.y * wordPitch() + int(gl_WorkGroupID.x)] = rowBits[row];
+}

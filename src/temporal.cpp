@@ -1,4 +1,7 @@
 #include "temporal.h"
+#if LGCR_ENABLE_CUDA
+#include "gpu_io.h"
+#endif
 
 #include <type_traits>
 #ifdef LGCR_GPU_IO
@@ -61,6 +64,7 @@ struct TemporalData {
     float tolerance;
     bool subX, subY, profile, resident;
     std::shared_ptr<CudaTemporal> gpu;
+    std::shared_ptr<VulkanBackend> vulkan;
     std::shared_ptr<FrameWorkspacePool> pool;
 };
 
@@ -228,19 +232,21 @@ const VSFrame *VS_CC temporalGetFrame(int n, int reason, void *data, void **,
     const VSFrame *cur = api->getFrameFilter(n, d.node, ctx);
     TemporalWindow window(api);
     window.load(d.node, cur, n, d.vi.numFrames, d.radius, ctx);
-    if (window.frames.empty() && (!d.gpu || d.resident))
+    if (window.frames.empty() && ((!d.gpu && !d.vulkan) || d.resident))
         return cur;
     std::sort(window.frames.begin(), window.frames.end(), [](const auto &a, const auto &b) {
         return std::abs(a.offset) < std::abs(b.offset);
     });
+#if LGCR_ENABLE_VULKAN
+    if (d.vulkan)
+        return processVulkan(*d.vulkan, n, cur, &window, ctx, api, d.profile);
+#endif
     const auto &fmt = d.vi.format;
 #if LGCR_ENABLE_CUDA
     if (d.gpu) {
         // Share the original Y before handing a resident center frame to
         // CUDA. Only new U/V planes belong to the temporal producer.
-        const VSFrame *planes[] = {cur, nullptr, nullptr};
-        const int ids[3] = {};
-        auto *dst = api->newVideoFrame2(&fmt, d.vi.width, d.vi.height, planes, ids, cur, core);
+        auto *dst = newChromaFrame(d.vi, cur, core, api);
 #ifdef LGCR_GPU_IO
         if (dst && d.resident) {
             // Check scene flags before exporting. An exported input belongs
@@ -336,11 +342,12 @@ void VS_CC temporalFree(void *data, VSCore *, const VSAPI *api) {
 } // namespace
 
 void createTemporalFilter(VSMap *out, VSNode *node, const LGCRData &d, bool profile,
-                          VSCore *core, const VSAPI *api, std::shared_ptr<CudaTemporal> gpu) {
+                          VSCore *core, const VSAPI *api, std::shared_ptr<CudaTemporal> gpu,
+                          std::shared_ptr<VulkanBackend> vulkan) {
     const auto &fmt = d.viIn->format;
     auto *params = new TemporalData{node, d.viOut, d.trad, d.tsearch, float(d.tsad),
                                     fmt.subSamplingW != 0, fmt.subSamplingH != 0,
-                                    profile, d.resident, std::move(gpu), d.workspacePool};
+                                    profile, d.resident, std::move(gpu), std::move(vulkan), d.workspacePool};
     const VSFilterDependency deps[] = {{node, rpGeneral}};
 #ifdef LGCR_GPU_IO
     if (d.resident) {

@@ -1,6 +1,7 @@
 #include "lgcr.h"
 #if LGCR_ENABLE_CUDA
 #include "cuda_v4.h"
+#include "gpu_plan.h"
 #include "cuda_classic.h"
 #include "cuda_storage.h"
 #include <cuda_runtime_api.h>
@@ -55,57 +56,16 @@ struct Slot {
         if (d.resident && b.width && cudaStreamSynchronize(stream) != cudaSuccess) return false;
 #endif
         b.width = 0;
-        std::vector<ReduceRow> down(5 * (w + h));
-        std::vector<ExpandRow> up(2 * (w + h));
-        std::vector<float> weights;
-        auto axis = [&](int n, int off, double shift) {
-            WeightTable t[5];
-            t[0] = areaWeights(2 * n, n, shift);
-            t[1] = buildWeights(2 * n, n, Kernel::Bilinear, 0, 0, 1, shift);
-            t[2] = buildWeights(2 * n, n, Kernel::Bicubic, 0, .6, 2, shift);
-            t[3] = softened(t[0]);
-            t[4] = softened(t[2]);
-            for (int k = 0; k < 5; ++k) {
-                if (t[k].sup > 18) return false;
-                for (int i = 0; i < n; ++i) {
-                    auto &r = down[k * (w + h) + off + i];
-                    r.start = t[k].start[i];
-                    r.taps = t[k].sup;
-                    std::copy_n(t[k].w.data() + i * r.taps, r.taps, r.weight);
-                }
-            }
-            auto a = cachedChromaAxis(&d, 2 * n, 2 * n, 2, shift);
-            if (a->sup != 6) return false;
-            for (int i = 0; i < 2 * n; ++i) {
-                auto &r = up[2 * off + i];
-                r.start = a->start[i];
-                r.sum = a->weightSum[i];
-                r.i = a->chromaBilin.i0[i];
-                r.fraction = a->chromaBilin.f[i];
-                for (int k = 0; k < 6; ++k) {
-                    if (a->am[i * 6 + k]) r.active |= 1 << k;
-                    r.weight[k] = a->w[i * 6 + k];
-                }
-            }
-            return true;
-        };
-        if (!axis(w, 0, d.shiftX) || !axis(h, w, d.shiftY)) return false;
+        GpuSamplingPlan sampling;
+        if (!sampling.prepare(d, w, h)) return false;
+        const auto &down = sampling.down;
+        const auto &up = sampling.up;
+        const auto &bank = sampling.bank;
         const size_t a = down.size() * sizeof(ReduceRow), c = up.size() * sizeof(ExpandRow);
-        // Cache all three operators. Only their mixture changes from frame to frame.
-        std::array<WeightTable, 12> tables;
-        size_t count = 0;
-        for (int k = 0; k < 3; ++k) {
-            auto *t = tables.data() + 4 * k;
-            auto kernel = k == 0 ? BPKernel::Area : k == 1 ? BPKernel::Lanczos : BPKernel::Triangle;
-            t[0] = bpWeights(2 * w, d.shiftX, kernel);
-            t[1] = bpWeights(2 * h, d.shiftY, kernel);
-            t[2] = bpTranspose(t[0]);
-            t[3] = bpTranspose(t[1]);
-            for (int i = 0; i < 4; ++i)
-                count += t[i].w.size();
-        }
-        estimator::BlurFilter bank[42];
-        estimator::makeFilters(bank, d.shiftX, d.shiftY);
+        const size_t count = sampling.count;
+        const auto &tables = sampling.tables;
+        std::vector<float> weights;
+        weights.reserve(count);
         const size_t planBytes = a + c + count * sizeof(float) + sizeof(bank);
 #ifdef LGCR_GPU_IO
         if (d.resident && planBytes > plan.bytes)

@@ -1,0 +1,79 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "model.glsl"
+
+layout(local_size_x = 128) in;
+shared dvec4 costs[128], bands[128];
+shared dvec2 roughness[128];
+shared ivec4 counts[128];
+
+float unit(float x) {
+    return clamp(x, 0.0, 1.0);
+}
+
+void main() {
+    int t = int(gl_LocalInvocationIndex);
+    bool frameGate = (pc.flags & FRAME_GATE) != 0;
+    bool softGate = (pc.flags & SOFT_GATE) != 0;
+    dvec4 c = dvec4(0), b = dvec4(0);
+    dvec2 q = dvec2(0);
+    ivec4 ac = ivec4(0);
+    for (int i = t; i < 400; i += 128) c += model.costs[i];
+    if (frameGate || softGate) {
+        for (int i = t; i < 144; i += 128) {
+            q += model.roughness[i];
+            ac += model.counts[i];
+        }
+    }
+    if (softGate)
+        for (int i = t; i < 512; i += 128) b += model.bands[i];
+    costs[t] = c;
+    counts[t] = ac;
+    roughness[t] = q;
+    bands[t] = b;
+    for (int size = 64; size != 0; size /= 2) {
+        barrier();
+        if (t < size) {
+            costs[t] += costs[t+size];
+            counts[t] += counts[t+size];
+            roughness[t] += roughness[t+size];
+            bands[t] += bands[t+size];
+        }
+    }
+    if (t != 0 || costs[0].w <= 0) return;
+
+    // Follow the same calibration as estimateDegradation. The initial
+    // zero model is the abstention case for unreliable or empty frames.
+    float l = float((costs[0].x - costs[0].y) / costs[0].w);
+    float m = float((costs[0].x - costs[0].z) / costs[0].w);
+    double rough = roughness[0].x / (roughness[0].y + 1e-10lf);
+    float gain = float(min(1.0lf, costs[0].w/2)) * (0.92 + 0.08*unit(max(abs(l), m)/0.035));
+    if (frameGate) {
+        vec4 total = vec4(counts[0]) + 8.0;
+        float ratio = total.x / total.z, detail = total.y / total.w;
+        float soft = unit(float(1.7lf - rough));
+        gain *= unit((ratio - 0.51)/0.27) * unit(1.0 - soft * unit((0.68 - detail)/0.20)/0.55);
+        if (gain <= 0) return;
+    }
+    float tri = unit((m - max(l, 0.0) - 0.02)/0.05);
+    float fit = unit(0.18 + l/0.12) * max(0.0, 1.0 - 2*tri);
+    float lobe = 0.0;
+    if (model.samples > 0 && fit < 1)
+        lobe = unit((float(model.hits) / model.samples - 0.045)/0.03) * unit(model.samples/128.0);
+    float lanc = fit + (1.0 - fit)*lobe;
+    tri *= 1.0 - lobe;
+    if (softGate) {
+        float risk = unit((1.1 - float(rough))/0.30) * unit((l + 0.075)/0.04);
+        double mid = bands[0].y/(bands[0].x + 1e-12lf);
+        double tail = bands[0].w/(bands[0].z + 1e-12lf);
+        if (risk > 0 && lanc < 0.68 && mid >= 0.65lf && mid <= 1.9lf) {
+            double expected = 0.65lf + mid*(2.26lf - 0.47lf*mid);
+            risk *= unit(float((expected + 0.085lf - tail)/0.06lf));
+        }
+        lanc += risk*max(0.0, 0.68 - lanc);
+        tri *= 1.0 - risk;
+    }
+    model.lanczos = lanc;
+    model.triangle = tri;
+    model.gain = gain;
+}

@@ -1,0 +1,50 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "model.glsl"
+
+layout(local_size_x = 128) in;
+shared dvec4 totals[128];
+
+float readAt(int offset, int stepSize, int i, int n) {
+    return i < n ? pc.d.v[offset + i*stepSize] : 0.0;
+}
+
+void main() {
+    // A group spans one sampled line. Keep the order-2, -3, -6 and -7
+    // differences together, as the mid/tail comparison needs all four.
+    int slot = int(gl_WorkGroupID.y), line = int(gl_WorkGroupID.x);
+    bool vertical = (slot & 1) != 0;
+    int n = vertical ? pc.h : pc.w, count = vertical ? pc.w : pc.h;
+    int row = line * max(1, count / 64);
+    int t = int(gl_LocalInvocationIndex);
+    dvec4 sum = dvec4(0);
+    if (row < count && n >= 8) {
+        int stride = vertical ? pc.w : 1;
+        int offset = (8 + slot/2)*pc.w*pc.h + row*(vertical ? 1 : pc.w);
+        for (int i = t; i < n - 2; i += 128) {
+            vec4 a = vec4(readAt(offset, stride, i, n), readAt(offset, stride, i+1, n),
+                          readAt(offset, stride, i+2, n), readAt(offset, stride, i+3, n));
+            vec4 b = vec4(readAt(offset, stride, i+4, n), readAt(offset, stride, i+5, n),
+                          readAt(offset, stride, i+6, n), readAt(offset, stride, i+7, n));
+            vec4 d1 = vec4(a.yzw, b.x) - a;
+            vec3 e1 = b.yzw - b.xyz;
+            vec4 d2 = vec4(d1.yzw, e1.x) - d1;
+            vec2 e2 = e1.yz - e1.xy;
+            vec4 d3 = vec4(d2.yzw, e2.x) - d2;
+            float e3 = e2.y - e2.x;
+            vec4 d4 = vec4(d3.yzw, e3) - d3;
+            vec3 d5 = d4.yzw - d4.xyz;
+            vec2 d6 = d5.yz - d5.xy;
+            dvec4 z = dvec4(d2.x, i+3 < n ? d3.x : 0.0, i+6 < n ? d6.x : 0.0,
+                            i+7 < n ? d6.y - d6.x : 0.0);
+            sum += z*z;
+        }
+    }
+    totals[t] = sum;
+    for (int size = 64; size != 0; size /= 2) {
+        barrier();
+        if (t < size) totals[t] += totals[t+size];
+    }
+    if (t == 0)
+        model.bands[slot*128 + line] = totals[0] / max(dvec4(n) - dvec4(2, 3, 6, 7), dvec4(1));
+}

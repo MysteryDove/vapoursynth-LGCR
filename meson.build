@@ -96,9 +96,23 @@ common = [
     '-D_USE_MATH_DEFINES',
 ]
 cuda = get_option('cuda')
+vulkan = get_option('vulkan')
+gpu_args = []
+if vulkan or get_option('gpu_io')
+    # Header-only dependency. Resolve entry points against the active VS
+    # instance for native GPU input, or the system loader for host clips.
+    sdk = run_command(find_program('python3', native: true), '-c',
+                      'import os; print(os.getenv("VULKAN_SDK", ""))', check: true).stdout().strip()
+    if sdk != ''
+        common += [(cpp.get_argument_syntax() == 'msvc' ? '/I' : '-I') + (sdk / 'include')]
+    endif
+    if not cpp.has_header('vulkan/vulkan_core.h', args: common)
+        error('Install Vulkan headers or set VULKAN_SDK')
+    endif
+endif
 if get_option('gpu_io')
-    if not cuda
-        error('gpu_io requires -Dcuda=true')
+    if not cuda and not vulkan
+        error('gpu_io requires -Dcuda=true or -Dvulkan=true')
     endif
     common += ['-DVS_USE_API_43', '-DLGCR_GPU_IO']
 endif
@@ -134,7 +148,7 @@ if cuda
         'cuda-bp',
         input: 'src/cuda_bp.cu',
         output: 'cuda_bp.o',
-        depend_files: files('src/cuda_bp.h', 'src/bp_gain.h', 'src/fit.h', 'src/cuda_v4.h', 'src/cuda_v4.cuh',
+        depend_files: files('src/cuda_bp.h', 'src/gpu_tables.h', 'src/bp_gain.h', 'src/fit.h', 'src/cuda_v4.h', 'src/cuda_v4.cuh',
                             'src/cuda_bm.cuh', 'src/fringe_common.h', 'src/fringe_direction.h',
                             'src/fringe_field.h', 'src/fringe_residual.h', 'src/cuda_moments.cuh',
                             'src/degradation.h', 'src/cuda_estimate.cuh', 'src/cuda_temporal.h',
@@ -142,18 +156,51 @@ if cuda
         command: cuda_compile,
     )
 endif
+if vulkan
+    glsl = find_program('glslangValidator', 'glslang', native: true)
+    py = find_program('python3', native: true)
+    modules = []
+    foreach kernel : [
+        'unpack', 'model_cells', 'model_candidates', 'model_quality', 'model_band',
+        'model_lobes', 'model_scores', 'model_decide', 'spatial_seed', 'spatial_dilate',
+        'spatial_guide', 'spatial_spline', 'spatial_smooth', 'spatial_mutual',
+        'spatial_fit', 'spatial_transfer', 'spatial_bm', 'fringe', 'bp_residual',
+        'bp_update', 'pack', 'motion', 'fusion',
+    ]
+        modules += custom_target(
+            kernel + '-spv',
+            input: 'src/vulkan/' + kernel + '.comp',
+            output: kernel + '.spv',
+            depfile: kernel + '.d',
+            command: [glsl, '-V', '--target-env', 'vulkan1.2', '--depfile', '@DEPFILE@',
+                      '-o', '@OUTPUT@', '@INPUT@'],
+        )
+    endforeach
+    gpu_src += custom_target(
+        'vulkan-shaders',
+        input: modules,
+        output: 'shaders.h',
+        command: [py, files('src/vulkan/embed.py'), '@OUTPUT@', '@INPUT@'],
+    )
+    gpu_src += files('src/vulkan/device.cpp', 'src/vulkan/submit.cpp',
+                     'src/vulkan/compute.cpp', 'src/vulkan/backend.cpp')
+    gpu_args += ['-DLGCR_ENABLE_VULKAN=1']
+    if host_machine.system() != 'windows' and not cuda
+        gpu_deps += cpp.find_library('dl')
+    endif
+endif
 plugin = shared_module(
     'lgcr',
     src,
     gpu_src,
     dependencies: [vsheaders] + deps + gpu_deps,
-    cpp_args: common + simd_args + ['-DLGCR_ENABLE_CUDA=' + (
+    cpp_args: common + gpu_args + simd_args + ['-DLGCR_ENABLE_CUDA=' + (
         cuda ? '1' : '0'
     )],
     install: true,
     install_dir: get_option('libdir') / 'vapoursynth',
 )
-summary({'SIMD': simd, 'CUDA': cuda})
+summary({'SIMD': simd, 'CUDA': cuda, 'Vulkan': vulkan})
 if get_option('tests')
     scalar = shared_module(
         'lgcr_scalar',
@@ -236,6 +283,23 @@ if get_option('tests')
         if host_machine.system() != 'windows'
             test('compare_v4', py, args: files('test/compare_v4.py') + fixtures)
         endif
+        if get_option('gpu_io')
+            resident_env = environment()
+            resident_env.set('LGCR_PLUGIN', plugin.full_path())
+            resident_env.set('LGCR_TEST_GPU_IO', '1')
+            if vulkan and cuda
+                resident_env.set('LGCR_TEST_MIXED', '1')
+            endif
+            resident_env.prepend('PYTHONPATH', meson.project_source_root())
+            resident_env.set('OPENBLAS_NUM_THREADS', '1')
+        endif
+        if vulkan
+            test('vulkan', py, args: files('test/test_vulkan.py'), env: env, depends: plugin, timeout: 180)
+            if get_option('gpu_io')
+                test('vulkan_resident', py, args: files('test/test_vulkan.py'), env: resident_env,
+                     depends: plugin, timeout: 180)
+            endif
+        endif
         if cuda
             moments_obj = custom_target(
                 'cuda-moments-test-object',
@@ -262,10 +326,6 @@ if get_option('tests')
             test('cuda_v4', py, args: files('test/test_cuda_v4.py'), env: env, depends: plugin, timeout: 180)
             test('cuda_temporal', py, args: files('test/test_cuda_temporal.py'), env: env, depends: plugin, timeout: 180)
             if get_option('gpu_io')
-                resident_env = environment()
-                resident_env.set('LGCR_PLUGIN', plugin.full_path())
-                resident_env.set('LGCR_TEST_GPU_IO', '1')
-                resident_env.prepend('PYTHONPATH', meson.project_source_root())
                 test('cuda_resident', py, args: files('test/test_cuda_v4.py'), env: resident_env, depends: plugin, timeout: 180)
                 test('cuda_temporal_resident', py, args: files('test/test_cuda_temporal.py'), env: resident_env, depends: plugin, timeout: 180)
                 test(

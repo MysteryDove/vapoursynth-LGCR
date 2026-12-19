@@ -4,16 +4,18 @@
 #include "cuda_classic.h"
 #include "cuda_storage.h"
 #include "cuda_temporal.h"
+#include "gpu_io.h"
 #ifdef LGCR_GPU_IO
 #include "cuda_imports.h"
 #include "cuda_interop.h"
 #endif
 
-#include <condition_variable>
 #include <mutex>
 
 namespace lgcr {
 namespace {
+
+static_assert(maxTemporalRefs == TemporalWindow::maxRefs);
 
 struct TemporalSlot {
     cudaStream_t stream = nullptr;
@@ -45,25 +47,10 @@ struct TemporalSlot {
 // download completes. A per-entry lock lets overlapping windows build
 // distinct spatial frames concurrently without duplicating a shared tap.
 struct SpatialFrame {
-    int n = -1, users = 0;
-    uint64_t age = 0;
     std::mutex mutex;
-    bool ready = false;
     CudaStorage image;
     BPEstimate model;
 };
-
-BPEstimate initialModel(const LGCRData &d, const VSFrame *frame, const VSAPI *api) {
-    if (!d.bp || d.bpKernel == BPKernel::Adaptive) return {};
-    Plane y, u, v;
-    if (d.needsHostEstimate()) {
-        const auto *fmt = &d.viIn->format;
-        readInputPlane(y, frame, 0, d.outW, d.outH, fmt, api);
-        readInputPlane(u, frame, 1, d.outW / 2, d.outH / 2, fmt, api);
-        readInputPlane(v, frame, 2, d.outW / 2, d.outH / 2, fmt, api);
-    }
-    return estimateDegradation(d, y, u, v);
-}
 
 } // namespace
 
@@ -72,82 +59,21 @@ struct CudaTemporal {
     ClassicIO classic;
     int device;
     std::mutex mutex;
-    std::condition_variable available;
-    std::vector<SpatialFrame> cache;
-    uint64_t age = 0;
-    unsigned freeSlots = 7;
+    GpuFramePool<SpatialFrame> pool;
 #ifdef LGCR_GPU_IO
     Reservation reservation;
     Imports imports;
     FrameTimeline timeline;
 #endif
     // Destruction drains the streams before releasing imports and scratch.
-    TemporalSlot slots[3];
+    TemporalSlot slots[GpuFramePool<SpatialFrame>::slots];
 
     CudaTemporal(const LGCRData &d, int device)
-        : options(d), device(device),
-          cache(d.resident ? 0 : std::min(2 * d.trad + 5, d.viOut.numFrames)) {}
-
-    struct Lease {
-        CudaTemporal &state;
-        int slot = 0;
-        SpatialFrame *entries[maxTemporalRefs + 1]{};
-        const int count;
-
-        Lease(CudaTemporal &s, int n, const TemporalWindow &window)
-            : state(s), count(1 + int(window.frames.size())) {
-            auto key = [&](int i) { return i ? n + window.frames[i - 1].offset : n; };
-            std::unique_lock lock(s.mutex);
-            // Reserve the entire window atomically. A seek cannot deadlock
-            // two callers that each need a tap still held by the other.
-            s.available.wait(lock, [&] {
-                if (!s.freeSlots) return false;
-                int extra = 0;
-                for (const auto &entry : s.cache) {
-                    if (!entry.users) continue;
-                    int i = 0;
-                    while (i < count && key(i) != entry.n) ++i;
-                    extra += i == count;
-                }
-                return extra + count <= int(s.cache.size());
-            });
-            while (!(s.freeSlots & (1u << slot))) ++slot;
-            s.freeSlots &= ~(1u << slot);
-            // Pin hits first so a miss cannot evict a later tap in this job.
-            for (int i = 0; i < count; ++i) {
-                for (auto &e : s.cache) {
-                    if (e.n != key(i)) continue;
-                    entries[i] = &e;
-                    ++e.users;
-                    break;
-                }
-            }
-            for (int i = 0; i < count; ++i) {
-                auto *&e = entries[i];
-                if (!e) {
-                    for (auto &candidate : s.cache)
-                        if (!candidate.users && (!e || candidate.age < e->age)) e = &candidate;
-                    e->users = 1;
-                    e->n = key(i);
-                    e->ready = false;
-                }
-                e->age = ++s.age;
-            }
-        }
-        Lease(const Lease &) = delete;
-        ~Lease() {
-            {
-                std::lock_guard lock(state.mutex);
-                for (int i = 0; i < count; ++i) --entries[i]->users;
-                state.freeSlots |= 1u << slot;
-            }
-            state.available.notify_all();
-        }
-    };
+        : options(d), device(device), pool(d, true) {}
 
     bool host(TemporalJob &job, int n, const VSFrame *const *frames, const TemporalWindow &window,
               VSFrame *dst, VSCore *core, const VSAPI *api, int &misses) {
-        Lease lease(*this, n, window);
+        GpuFramePool<SpatialFrame>::Lease lease(pool, n, &window);
         auto &slot = slots[lease.slot];
         const size_t pitch = size_t(job.width) * options.viOut.format.bytesPerSample;
         const size_t bytes = pitch * job.height;

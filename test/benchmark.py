@@ -267,9 +267,9 @@ def throughput_matrix_for(args):
         taps = tuple((name, value) for name, value in
                      (("trad", args.trad), ("tsearch", args.tsearch)) if value is not None)
         sizes = sizes if args.width or args.height else ((1920, 1080),)
-        if args.cuda_full:
+        if args.backend != "cpu":
             return [Case(w, h, 1, 1, "420", "spline36", str(a), True,
-                         (("algo", a), ("backend", "cuda")) + taps, "TRecon")
+                         (("algo", a), ("backend", args.backend)) + taps, "TRecon")
                     for w, h in sizes for a in (7, 8)]
         return [case for w, h in sizes for case in (
             *(Case(w, h, sw, sh, ss, "default", "default", False, (), "Sharpen")
@@ -292,8 +292,8 @@ def throughput_matrix_for(args):
         algo = "8" if args.fringe else "7"
         if args.bm:
             opts += (("bm", 1),)
-        if args.cuda_full:
-            opts += (("backend", "cuda"),)
+        if args.backend != "cpu":
+            opts += (("backend", args.backend),)
         return [Case(w,h,1,1,"420","spline36",algo,not args.dense,opts) for w,h in sizes]
     if args.preset == "upscale":
         sizes = sizes if args.width or args.height else ((1920,1080),(3840,2160))
@@ -426,15 +426,15 @@ def request_frame_async(node, n):
     return future
 
 
-def run_async_window(node, start_frame, inflight, duration, collect_profiles):
+def run_async_window(node, start_frame, inflight, duration, collect_profiles, drain_gpu=False):
     """Keep a fixed request window full and timestamp completion callbacks."""
     completions = queue.Queue()
     active = {}
     next_frame = start_frame
 
-    def submit(frame_number):
+    def submit(frame_number, source=node):
         submitted_ns = time.perf_counter_ns()
-        future = request_frame_async(node, frame_number)
+        future = request_frame_async(source, frame_number)
         active[future] = (frame_number, submitted_ns)
         future.add_done_callback(
             lambda done, stamp=submitted_ns: completions.put(
@@ -453,12 +453,14 @@ def run_async_window(node, start_frame, inflight, duration, collect_profiles):
         future, submitted_ns, completed_ns = item
         frame_number, _ = active.pop(future)
         frame = future.result()
-        if completed_ns <= deadline_ns:
+        if drain_gpu or completed_ns <= deadline_ns:
             sample = {
                 "frame": frame_number,
                 "cuda_bp": int(frame.props.get("_LGCR_bp_cuda",0)),
                 "cuda_pipeline": int(frame.props.get("_LGCR_cuda_pipeline",0)),
                 "cuda_temporal": int(frame.props.get("_LGCR_temporal_cuda", 0)),
+                "vulkan_pipeline": int(frame.props.get("_LGCR_vulkan_pipeline", 0)),
+                "vulkan_temporal": int(frame.props.get("_LGCR_temporal_vulkan", 0)),
                 "gpu_io": int(frame.props.get("_LGCR_gpu_io",0)),
                 "gpu_async": int(frame.props.get("_LGCR_gpu_async",0)),
                 "latency_ms": (completed_ns - submitted_ns) / 1e6,
@@ -466,6 +468,9 @@ def run_async_window(node, start_frame, inflight, duration, collect_profiles):
             if collect_profiles:
                 stages, _, _, cpu_profile = frame_profile(frame)
                 sample["spatial_misses"] = frame.props.get("_LGCR_spatial_misses")
+                if sample["vulkan_pipeline"]:
+                    stages.update({key[6:-3]: float(frame.props[key]) for key in frame.props
+                                   if key.startswith("_LGCR_vk_") and key.endswith("_us")})
                 sample["stage_us"] = stages
                 sample["cpu_profile_us"] = cpu_profile
                 sample["plugin_total_ms"] = float(
@@ -500,27 +505,36 @@ def run_async_window(node, start_frame, inflight, duration, collect_profiles):
     # through interpreter shutdown, particularly on Classic.
     while active:
         consume(completions.get(), False)
+    if drain_gpu:
+        # Resident callbacks can return as soon as work is submitted.
+        # Issue one new frame after all submissions, download it, and count
+        # both the frame and the time spent draining the compute queue.
+        submit(next_frame, node.std.GPUDownload())
+        next_frame += 1
+        consume(completions.get(), False)
+        deadline_ns = time.perf_counter_ns()
     elapsed_s = (deadline_ns - begin_ns) / 1e9
     return samples, next_frame, elapsed_s
 
 
 def run_throughput_case(node, case, args):
     next_frame = 0
+    drain_gpu = args.gpu_io and not args.gpu_roundtrip
     _, next_frame, _ = run_async_window(
-        node, next_frame, args.inflight, args.warmup, False)
+        node, next_frame, args.inflight, args.warmup, False, drain_gpu)
     reset_peak_rss()
     samples, _, elapsed_s = run_async_window(
-        node, next_frame, args.inflight, args.duration, not args.no_profile)
+        node, next_frame, args.inflight, args.duration, not args.no_profile, drain_gpu)
     if not samples:
         raise RuntimeError(f"no frames completed for {case.key}")
 
-    if args.cuda_full and not all(s["cuda_pipeline"] for s in samples):
-        raise RuntimeError("CUDA pipeline requested but fell back")
+    if args.backend != "cpu" and not all(s[f"{args.backend}_pipeline"] for s in samples):
+        raise RuntimeError(f"{args.backend} pipeline requested but fell back")
     if args.gpu_io and not all(s["gpu_io"] for s in samples):
         raise RuntimeError("GPU frame I/O did not run")
-    if (args.cuda_full and case.operation == "TRecon" and args.trad != 0 and
-            not all(s["cuda_temporal"] for s in samples)):
-        raise RuntimeError("CUDA temporal fusion did not run")
+    if (args.backend != "cpu" and case.operation == "TRecon" and args.trad != 0 and
+            not all(s[f"{args.backend}_temporal"] for s in samples)):
+        raise RuntimeError(f"{args.backend} temporal fusion did not run")
     misses = [s["spatial_misses"] for s in samples if s.get("spatial_misses") is not None]
     latencies = [sample["latency_ms"] for sample in samples]
     stage_samples = {stage: [] for stage in STAGES}
@@ -528,7 +542,7 @@ def run_throughput_case(node, case, args):
     plugin_total_samples = []
     for sample in samples:
         for stage, value in sample.get("stage_us", {}).items():
-            stage_samples[stage].append(value)
+            stage_samples.setdefault(stage, []).append(value)
         for slot, value in sample.get("cpu_profile_us", {}).items():
             cpu_samples[slot].append(value)
         if "plugin_total_ms" in sample:
@@ -544,6 +558,8 @@ def run_throughput_case(node, case, args):
         "inflight": args.inflight,
         "duration_s": elapsed_s,
         "frames": len(samples),
+        "vulkan_full_frames": sum(s["vulkan_pipeline"] for s in samples),
+        "vulkan_temporal_frames": sum(s["vulkan_temporal"] for s in samples),
         "cuda_full_frames": sum(s["cuda_pipeline"] for s in samples),
         "cuda_temporal_frames": sum(s["cuda_temporal"] for s in samples),
         "spatial_misses_per_frame": sum(misses) / len(misses) if misses else None,
@@ -601,7 +617,10 @@ def main():
     parser.add_argument("--image", help="RGB still for a natural-image workload (requires Pillow)")
     parser.add_argument("--fringe", action="store_true", help="benchmark Algo 8 fringe protection")
     parser.add_argument("--bm", action="store_true", help="include collaborative chroma filtering in v4")
-    parser.add_argument("--cuda-full", action="store_true", help="require CUDA spatial reconstruction in Recon or TRecon")
+    backend = parser.add_mutually_exclusive_group()
+    backend.add_argument("--backend", choices=("cpu", "cuda", "vulkan"), help="require this reconstruction backend")
+    backend.add_argument("--cuda-full", dest="backend", action="store_const", const="cuda",
+                         help="alias for --backend cuda")
     parser.add_argument("--trad", type=int, help="TRecon temporal radius for the filters preset")
     parser.add_argument("--tsearch", type=int, help="TRecon motion search radius in pixels")
     parser.add_argument("--gpu-io", action="store_true", help="use R81 GPU frames")
@@ -628,8 +647,10 @@ def main():
         parser.error("--source-frames must be positive and values above 1 require throughput mode")
     if args.gpu_roundtrip:
         args.gpu_io = True
-    if args.gpu_io:
-        args.cuda_full = True
+    if args.backend is None:
+        args.backend = "cuda" if args.gpu_io else "cpu"
+    if args.gpu_io and args.backend == "cpu":
+        parser.error("--gpu-io requires a GPU backend")
     if args.source_mode == "fresh":
         if args.mode != "throughput":
             parser.error("--source-mode fresh requires throughput mode")
@@ -637,8 +658,8 @@ def main():
             parser.error("fresh host frames require --gpu-roundtrip for GPU frame I/O")
     if (args.trad is not None or args.tsearch is not None) and args.preset != "filters":
         parser.error("--trad and --tsearch require --preset filters")
-    if args.cuda_full and args.preset not in ("v4", "filters"):
-        parser.error("--cuda-full requires --preset v4 or filters")
+    if args.backend != "cpu" and args.preset not in ("v4", "filters"):
+        parser.error("GPU backends require --preset v4 or filters")
     if args.preset in ("algo7", "adaptive", "blind", "gain", "upscale", "v4", "defaults", "filters") and args.mode != "throughput":
         parser.error(f"--preset {args.preset} requires --mode throughput")
     if args.threads < 1:
@@ -722,7 +743,8 @@ def main():
         "source_mode": args.source_mode,
         "image": os.path.basename(args.image) if args.image else None,
         "namespace": args.namespace,
-        "cuda_full": args.cuda_full,
+        "backend": args.backend,
+        "cuda_full": args.backend == "cuda",
         "gpu_io": args.gpu_io,
         "gpu_roundtrip": args.gpu_roundtrip,
     }

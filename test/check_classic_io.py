@@ -7,14 +7,16 @@ import numpy as np
 import vapoursynth as vs
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--temporal", action="store_true", help="exercise the CUDA temporal frame cache")
+parser.add_argument("--backend", choices=("cuda", "vulkan"), default="cuda")
+parser.add_argument("--width", type=int, default=642, help="use 640 to exercise direct Vulkan copies")
+parser.add_argument("--temporal", action="store_true", help="exercise the GPU temporal frame cache")
 args = parser.parse_args()
 core = vs.core
 core.num_threads = 4
 core.max_cache_size = 96
 core.std.LoadPlugin(os.environ['LGCR_PLUGIN'])
 fmt = core.query_video_format(vs.YUV, vs.INTEGER, 16, 1, 1)
-clip = core.std.BlankClip(format=fmt, width=642, height=360, length=64)
+clip = core.std.BlankClip(format=fmt, width=args.width, height=360, length=64)
 
 
 def fill(n, f):
@@ -27,7 +29,7 @@ def fill(n, f):
 
 
 src = clip.std.ModifyFrame(clip, fill)
-options = dict(algo=7, kernel="spline36", bp=1, bpkernel="adaptive", backend="cuda")
+options = dict(algo=7, kernel="spline36", bp=1, bpkernel="adaptive", backend=args.backend)
 op = core.lgcr.TRecon if args.temporal else core.lgcr.Recon
 nodes = [op(src, **options) for _ in range(2)]
 digest = hashlib.sha256()
@@ -35,10 +37,10 @@ for start in range(0, 64, 8):
     futures = [nodes[n % 2].get_frame_async(n) for n in range(start, start + 8)]
     for future in futures:
         out = future.result()
-        assert out.props['_LGCR_cuda_pipeline'] == 1
+        assert out.props[f'_LGCR_{args.backend}_pipeline'] == 1
         assert out.props['_LGCR_gpu_io'] == 0
         if args.temporal:
-            assert out.props['_LGCR_temporal_cuda'] == 1
+            assert out.props[f'_LGCR_temporal_{args.backend}'] == 1
         for p in range(3):
             digest.update(np.asarray(out[p]).tobytes())
     del futures, future, out

@@ -54,7 +54,7 @@ for n in range(6):
 
 # The string backend replaces the numeric selector, including its BP-only mode.
 for options, message in [
-    (dict(backend="vulkan"), "not yet implemented"),
+    (dict(backend="vulkan", algo=2), "Vulkan requires algo=7 or 8"),
     (dict(backend="auto"), "backend must be"),
     (dict(backend=""), "backend must be"),
     (dict(backend=b"cpu\x00cuda"), "backend must be"),

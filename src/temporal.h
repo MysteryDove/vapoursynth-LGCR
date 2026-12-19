@@ -7,6 +7,9 @@ namespace lgcr {
 // Only frames on the current side of a scene boundary may contribute.
 // These references also keep borrowed float planes alive for guided taps.
 struct TemporalWindow {
+    static constexpr int maxRadius = 8;
+    static constexpr int maxRefs = 2 * maxRadius;
+
     struct Neighbor {
         const VSFrame *frame;
         int offset;
@@ -31,9 +34,18 @@ bool temporalCuda(CudaTemporal &state, int n, const VSFrame *center, const Tempo
                   VSFrame *dst, VSCore *core, const VSAPI *api, bool profile);
 #endif
 
-// Consumes one node reference. Host CUDA takes the original 4:2:0 node,
-// while CPU and resident CUDA take the spatial 4:4:4 node.
+#if LGCR_ENABLE_VULKAN
+std::shared_ptr<VulkanBackend> makeVulkanBackend(const LGCRData &d, VSCore *core,
+                                                 const VSAPI *api, bool temporal);
+const VSFrame *processVulkan(VulkanBackend &state, int n, const VSFrame *center,
+                             const TemporalWindow *window, VSFrameContext *ctx,
+                             const VSAPI *api, bool profile);
+#endif
+
+// Consumes one node reference. Host GPU backends take the original 4:2:0
+// node. CPU and resident GPU backends take the spatial 4:4:4 node.
 void createTemporalFilter(VSMap *out, VSNode *node, const LGCRData &d, bool profile,
-                          VSCore *core, const VSAPI *api, std::shared_ptr<CudaTemporal> gpu);
+                          VSCore *core, const VSAPI *api, std::shared_ptr<CudaTemporal> gpu,
+                          std::shared_ptr<VulkanBackend> vulkan = {});
 
 } // namespace lgcr

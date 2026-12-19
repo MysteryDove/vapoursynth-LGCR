@@ -1,0 +1,237 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "spatial.glsl"
+
+layout(local_size_x = 32, local_size_y = 4) in;
+
+// Each logical row has 28 outputs and two columns of halo at either end.
+// Use subgroup-relative addressing, independent of how a driver orders the
+// local invocation IDs. Small or partially populated subgroups share LDS.
+shared dvec4 columns[128];
+
+bool shuffleRows() {
+    return gl_SubgroupSize >= 32u && gl_NumSubgroups * gl_SubgroupSize == 128u;
+}
+
+uint rowIndex() {
+    return shuffleRows() ? gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID
+                         : gl_LocalInvocationIndex;
+}
+
+dvec4 sumFive(dvec4 v) {
+    if (shuffleRows()) {
+        uint lane = gl_SubgroupInvocationID;
+        uint next = (lane & ~31u) | ((lane + 1u) & 31u);
+        uint prev = (lane & ~31u) | ((lane - 2u) & 31u);
+        precise dvec4 pair = v + subgroupShuffle(v, next);
+        precise dvec4 left = subgroupShuffle(pair, prev);
+        precise dvec4 right = subgroupShuffle(pair, next);
+        return (left + v) + right;
+    }
+    int i = int(gl_LocalInvocationIndex);
+    columns[i] = v;
+    barrier();
+    int p = clamp(i, 2, 125);
+    precise dvec4 sum = (columns[p - 2] + columns[p - 1]) + v + (columns[p + 1] + columns[p + 2]);
+    barrier();
+    return sum;
+}
+
+vec4 minimumFive(vec4 v) {
+    if (shuffleRows()) {
+        uint lane = gl_SubgroupInvocationID;
+        uint next = (lane & ~31u) | ((lane + 1u) & 31u);
+        uint prev = (lane & ~31u) | ((lane - 2u) & 31u);
+        vec4 pair = min(v, subgroupShuffle(v, next));
+        vec4 left = subgroupShuffle(pair, prev);
+        vec4 right = subgroupShuffle(pair, next);
+        return min(min(left, v), right);
+    }
+    int i = int(gl_LocalInvocationIndex);
+    columns[i] = dvec4(v);
+    barrier();
+    int p = clamp(i, 2, 125);
+    vec4 lo = min(min(vec4(columns[p - 2]), vec4(columns[p - 1])),
+                  min(vec4(columns[p + 1]), vec4(columns[p + 2])));
+    barrier();
+    return min(lo, v);
+}
+
+dvec4 terms(double z, dvec2 uv) {
+    return dvec4(z, z * z, z * uv);
+}
+
+void addSample(inout dvec4 chroma, inout dvec4 area, inout dvec4 triangle, inout dvec4 cubic,
+               inout vec4 bounds, int p, int n) {
+    vec2 uv = vec2(pc.d.v[8 * n + p], pc.d.v[9 * n + p]);
+    bounds = min(bounds, vec4(uv, -uv));
+    dvec2 c = dvec2(uv);
+    chroma += dvec4(c, c * c);
+    area += terms(double(pc.d.v[17 * n + p]), c);
+    triangle += terms(double(pc.d.v[18 * n + p]), c);
+    cubic += terms(double(pc.d.v[19 * n + p]), c);
+}
+
+vec2 affine(dvec4 moments, dvec2 mu, double f, double invC, double required, out double q, out bool possible) {
+    double mean = moments.x * f;
+    precise dvec3 cov = fma(moments.yzw, dvec3(f), -mean * dvec3(mean, mu));
+    double inverse = 1.0LF / (max(0.0LF, cov.x) + pc.eps);
+    double power = fma(cov.y, cov.y, cov.z * cov.z);
+    q = min(1.0LF, power * inverse * invC);
+    possible = !(moments.y <= 64.0LF && power < required * (max(0.0LF, cov.x) + 1e-6LF));
+    return clamp(vec2(cov.yz * inverse), -16, 16);
+}
+
+struct Fit {
+    double error;
+    double variance;
+    dvec2 slope;
+    double mean;
+};
+
+Fit fit(dvec4 moments, dvec2 mu, double variance) {
+    dvec4 m = moments / 25.0LF;
+    double vz = max(0.0LF, m.y - m.x * m.x);
+    dvec2 cov = m.zw - mu * m.x;
+    double inv = 1.0LF / (vz + 1e-6LF);
+    double e = max(0.0LF, variance - dot(cov, cov) * inv);
+    return Fit(e / (variance + 1e-9LF), vz, cov * inv, m.x);
+}
+
+// The two blurred guides only affect an accurate sharp fit. Compute their
+// moments and the selected cross term after the sharp tests have passed.
+double blurGate(ivec2 g, int n, dvec2 mu, double variance, Fit best, int index) {
+    dvec4 a = dvec4(0), b = dvec4(0);
+    double product = 0.0LF;
+    [[dont_unroll]] for (int r = -2; r <= 2; ++r) {
+        int row = clamp(g.y + r, 0, pc.h - 1) * pc.w;
+        [[dont_unroll]] for (int c = -2; c <= 2; ++c) {
+            int p = row + clamp(g.x + c, 0, pc.w - 1);
+            dvec2 uv = dvec2(pc.d.v[8 * n + p], pc.d.v[9 * n + p]);
+            double za = pc.d.v[20 * n + p], zb = pc.d.v[21 * n + p];
+            a += terms(za, uv);
+            b += terms(zb, uv);
+            product += double(pc.d.v[(17 + index) * n + p]) * (index == 2 ? zb : za);
+        }
+    }
+    double alternative = min(fit(a, mu, variance).error, fit(b, mu, variance).error);
+    double gate = clamp((alternative - best.error - 0.002LF) / 0.012LF, 0.0LF, 1.0LF);
+    if (gate <= 0) return 0.0LF;
+    dvec4 s = (index == 2 ? b : a) / 25.0LF;
+    double hs = product / 25.0LF - best.mean * s.x;
+    double orth = max(0.0LF, s.y - s.x * s.x - hs * hs / (best.variance + 1e-6LF));
+    double norm = dot(best.slope, best.slope);
+    double residual = dot(s.zw - mu * s.x, best.slope) - hs * norm;
+    double blur = residual / (orth * norm + 1e-8LF);
+    double tolerance = index == 1 ? 0.002LF : 0.035LF;
+    return gate * clamp((0.23LF - blur) / 0.16LF, 0.0LF, 1.0LF)
+                * clamp((tolerance - best.error) / (0.8LF * tolerance), 0.0LF, 1.0LF);
+}
+
+void main() {
+    int n = planeSize();
+    uint tid = rowIndex();
+    int lane = int(tid & 31u);
+    ivec2 g = ivec2(gl_WorkGroupID.xy) * ivec2(28, 4) + ivec2(lane - 2, int(tid >> 5));
+    bool requiredHere = lane >= 2 && lane < 30 && g.x < pc.w && g.y < pc.h && needsCoefficient(g);
+    // Halo lanes must contribute whenever a neighbor needs a fit. Small
+    // subgroups share LDS and must still reach the workgroup barriers.
+    if (shuffleRows() && (pc.flags & SPARSE) != 0u) {
+        if (subgroupBallot(requiredHere) == uvec4(0)) return;
+    }
+    dvec4 chroma = dvec4(0), area = dvec4(0), triangle = dvec4(0), cubic = dvec4(0);
+    vec4 bounds = vec4(1e30);
+    int top = max(0, g.y - 2), bottom = min(pc.h - 1, g.y + 2);
+    if (g.x >= 0 && g.x < pc.w && g.y < pc.h) {
+        int pos = top * pc.w + g.x;
+        for (int y = top; y <= bottom; ++y, pos += pc.w)
+            addSample(chroma, area, triangle, cubic, bounds, pos, n);
+    }
+    chroma = sumFive(chroma);
+    area = sumFive(area);
+    triangle = sumFive(triangle);
+    cubic = sumFive(cubic);
+    bounds = minimumFive(bounds);
+    if (!requiredHere) return;
+
+    int p = pixelIndex(g, pc.w);
+    pc.d.v[26 * n + p] = bounds.x;
+    pc.d.v[27 * n + p] = -bounds.z;
+    pc.d.v[28 * n + p] = bounds.y;
+    pc.d.v[29 * n + p] = -bounds.w;
+    pc.d.v[30 * n + p] = max(-bounds.z - bounds.x, -bounds.w - bounds.y);
+    int count = (bottom - top + 1) * (min(pc.w - 1, g.x + 2) - max(0, g.x - 2) + 1);
+    double f = count == 25 ? 0.04LF : 1.0LF / double(count);
+    dvec2 mu = chroma.xy * f;
+    precise dvec2 vc = fma(chroma.zw, dvec2(f), -mu * mu);
+    double variance = max(0.0LF, vc.x) + max(0.0LF, vc.y);
+    double invC = 1.0LF / (variance + pc.eps);
+    // If no sharp predictor can explain 96% of the chroma variance
+    // the selector rejects every model. Keep a conservative guard on
+    // the cutoff and repeat all truncated border windows below.
+    double required = 0.958LF * variance - 4.5e-11LF;
+    dvec3 q;
+    bvec3 possible;
+    vec2 a = affine(area, mu, f, invC, required, q.x, possible.x);
+    vec2 b = affine(triangle, mu, f, invC, required, q.y, possible.y);
+    vec2 c = affine(cubic, mu, f, invC, required, q.z, possible.z);
+    double high = max(q.x, max(q.y, q.z));
+    double ratio = high > 1e-9LF ? min(q.x, min(q.y, q.z)) / high : 0.0LF;
+    double gain = (q.x + q.y + q.z) / 3.0LF * ratio * (variance / (variance + double(pc.threshold) / 16.0LF));
+    pc.d.v[23 * n + p] = middle(a.x, b.x, c.x);
+    pc.d.v[24 * n + p] = middle(a.y, b.y, c.y);
+    pc.d.v[25 * n + p] = float(gain);
+    for (int k = 31; k <= 35; ++k) pc.d.v[k * n + p] = 0;
+
+    bool bounded = count == 25 && chroma.z + chroma.w <= 64.0LF;
+    if (bounded && (variance <= 9.5e-11LF || !any(possible))) return;
+
+    // Affine uses a truncated footprint, while model competition repeats
+    // border samples. Add only the missing samples to the same moments.
+    if (count != 25) {
+        int left = max(0, 2 - g.x), right = max(0, g.x + 3 - pc.w);
+        [[dont_unroll]] for (int y = g.y - 2; y <= g.y + 2; ++y) {
+            int row = clamp(y, 0, pc.h - 1) * pc.w;
+            bool full = y < 0 || y >= pc.h;
+            int countX = full ? 5 : left + right;
+            [[dont_unroll]] for (int i = 0; i < countX; ++i) {
+                int x = full ? clamp(g.x + i - 2, 0, pc.w - 1) : (i < left ? 0 : pc.w - 1);
+                addSample(chroma, area, triangle, cubic, bounds, row + x, n);
+            }
+        }
+    }
+    mu = chroma.xy / 25.0LF;
+    variance = (chroma.z + chroma.w) / 25.0LF - mu.x * mu.x - mu.y * mu.y;
+    if (variance <= 1e-10LF) return;
+    Fit best = fit(area, mu, variance);
+    Fit linear = fit(triangle, mu, variance);
+    int index = 0;
+    // Integer siting can make area and triangle identical. Keep the more
+    // permissive area tolerance on numerical ties, as in fitPatch.
+    if (linear.error + 1e-12LF < best.error) {
+        best = linear;
+        index = 1;
+    }
+    Fit sharp = fit(cubic, mu, variance);
+    if (sharp.error < best.error) {
+        best = sharp;
+        index = 2;
+    }
+    // The final tolerance of the selected model is always stricter than
+    // the initial 0.04 cutoff. Skip the 5x5 blur scan if it will zero out.
+    if (best.error >= (index == 1 ? 0.002LF : 0.035LF)) return;
+    double confidence = (1.0LF - best.error / 0.04LF) * min(1.0LF, variance / 0.001LF)
+                        * min(1.0LF, best.variance / 0.0008LF);
+    confidence *= blurGate(g, n, mu, variance, best, index);
+    if (confidence <= 0) return;
+    dvec2 slope = confidence * best.slope;
+    dvec2 intercept = confidence * (mu - best.mean * best.slope);
+    pc.d.v[31 * n + p] = float(confidence);
+    pc.d.v[32 * n + p] = float(slope.x);
+    pc.d.v[33 * n + p] = float(slope.y);
+    pc.d.v[34 * n + p] = float(intercept.x);
+    pc.d.v[35 * n + p] = float(intercept.y);
+}

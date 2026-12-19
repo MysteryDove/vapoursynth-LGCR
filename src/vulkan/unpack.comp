@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x=32, local_size_y=8) in;
+
+// Preserve the centered half-code on integer UV, including P16.
+float normalized(int p, int x, int y, float peak, float scale) {
+    RawPlane src = pc.io.src[p];
+    int i = y * src.stride + x;
+    int bits = sampleBits > 0 ? sampleBits : pc.bits;
+    if (bits == 32) return F32(src.address).v[i];
+    float code = bits == 8 ? float(U8(src.address).v[i]) : float(U16(src.address).v[i]);
+    precise float a = p == 0 ? code : code - 0.5 * peak;
+    precise float q = a * scale;
+    return fma(fma(-q, peak, a), scale, q);
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (y >= pc.h) return;
+    int n = pc.w * pc.h;
+    float peak = codePeak(), scale = 1.0 / peak;
+    for (int j = 2*y; j < 2*y+2; ++j) {
+        int col = 64 * int(gl_WorkGroupID.x) + int(gl_LocalInvocationID.x);
+        for (int k = 0; k < 2; ++k, col += 32)
+            if (col < 2 * pc.w)
+                pc.d.v[13*n + j*2*pc.w + col] = normalized(0, col, j, peak, scale);
+    }
+    if (x >= pc.w) return;
+    int i = y*pc.w + x;
+    pc.d.v[8*n + i] = normalized(1, x, y, peak, scale);
+    pc.d.v[9*n + i] = normalized(2, x, y, peak, scale);
+    pc.d.v[10*n + i] = 0;
+}

@@ -1,0 +1,39 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "model.glsl"
+#include "model_patch.glsl"
+
+layout(local_size_x = 128) in;
+shared float horizontal[39][5];
+
+void main() {
+    int cell = int(gl_WorkGroupID.x), k = int(gl_WorkGroupID.y);
+    if (model.cells[cell].energy < 0.0025) return;
+    int x0 = 2 * model.cells[cell].x, y0 = 2 * model.cells[cell].y;
+    int fx = 2*k, fy = fx + 1;
+    int t = int(gl_LocalInvocationIndex);
+    // The 31-tap support extends eight rows further at the last sample.
+    for (int i = t; i < 39*5; i += 128) {
+        int r = i / 5, x = i % 5;
+        if (r < pc.bank.v[fy].first || r > pc.bank.v[fy].last + 8) continue;
+        int sy = clamp(y0 + r - 15, 0, 2*pc.h - 1);
+        int row = 13*pc.w*pc.h + sy*(2*pc.w);
+        float sum = 0.0;
+        for (int a = pc.bank.v[fx].first; a <= pc.bank.v[fx].last; ++a) {
+            int sx = clamp(x0 + 2*x + a - 15, 0, 2*pc.w - 1);
+            sum = fma(pc.bank.v[fx].w[a], pc.d.v[row + sx], sum);
+        }
+        horizontal[r][x] = sum;
+    }
+    barrier();
+    float value = 0.0;
+    if (t < 25) {
+        for (int a = pc.bank.v[fy].first; a <= pc.bank.v[fy].last; ++a)
+            value = fma(pc.bank.v[fy].w[a], horizontal[2*(t/5) + a][t%5], value);
+    }
+    float energy;
+    float centered = detrend(value, 1, energy);
+    if (t == 0) model.candidates[cell][k].energy = energy;
+    if (t < 25)
+        model.candidates[cell][k].values[t] = centered * (1.0 / sqrt(energy + 1e-12));
+}

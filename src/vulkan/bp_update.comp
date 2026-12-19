@@ -1,0 +1,171 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "bp.glsl"
+
+layout(local_size_x = 32, local_size_y = 4) in;
+
+// One invocation updates a 2x2 quad. Keep U and V adjacent within each
+// row of a vector, allowing both horizontal phases to reuse the columns.
+shared vec4 columns[4][38];
+shared vec4 ranges[8][34];
+
+vec2 residual(int x, int y) {
+    int i = clamp(y, 0, pc.h-1)*pc.w + x;
+    return vec2(pc.d.v[11*pc.w*pc.h+i], pc.d.v[12*pc.w*pc.h+i]);
+}
+
+void project(int k, int taps, float weight, inout vec4 left, inout vec4 right) {
+    BPAxis tx = pc.axes.v[4*k+2], ty = pc.axes.v[4*k+3];
+    int shiftX = pc.axes.v[4*k].start & 1, shiftY = pc.axes.v[4*k+1].start & 1;
+    int lane = int(gl_LocalInvocationID.x), row = int(gl_LocalInvocationID.y);
+    int y = min(int(gl_GlobalInvocationID.y), pc.h-1);
+    int wy = ty.offset + 2*y*taps;
+    for (int i = lane; i < 32 + taps; i += 32) {
+        int x = clamp(32*int(gl_WorkGroupID.x) + i + tx.start, 0, pc.w - 1);
+        vec4 col = vec4(0);
+        vec2 p = residual(x, y + ty.start);
+        for (int j = 0; j < taps; ++j) {
+            vec2 q = residual(x, y + ty.start + j + 1);
+            vec4 uv = vec4(p, shiftY != 0 ? q : p);
+            p = q;
+            vec2 w = vec2(pc.weights.v[wy+j], pc.weights.v[wy+j+taps]);
+            col = fma(w.xxyy, uv, col);
+        }
+        columns[row][i] = col;
+    }
+    barrier();
+
+    int x = min(int(gl_GlobalInvocationID.x), pc.w-1);
+    int phase = x >= taps && x + taps < pc.w ? pc.w & ~1 : 2*x;
+    int wx = tx.offset + phase*taps;
+    vec4 a = vec4(0), b = vec4(0);
+    vec4 p = columns[row][lane];
+    for (int j = 0; j < taps; ++j) {
+        vec4 q = columns[row][lane+j+1];
+        a = fma(vec4(pc.weights.v[wx+j]), p, a);
+        b = fma(vec4(pc.weights.v[wx+j+taps]), shiftX != 0 ? q : p, b);
+        p = q;
+    }
+    left = fma(vec4(weight), a, left);
+    right = fma(vec4(weight), b, right);
+    barrier();
+}
+
+vec4 mergeBounds(vec4 a, vec4 b) {
+    return vec4(min(a.xy, b.xy), max(a.zw, b.zw));
+}
+
+// Each stored interval bounds a horizontal triple of observed samples.
+// Vertical triples and interpolation at each output phase follow below.
+void prepareBounds() {
+    for (int i = int(gl_LocalInvocationIndex); i < 34*8; i += 128) {
+        int x = clamp(32*int(gl_WorkGroupID.x) + i%34 - 1, 0, pc.w-1);
+        int y = clamp(4*int(gl_WorkGroupID.y) + i/34 - 2, 0, pc.h-1);
+        int row = y*pc.w;
+        vec2 a = readObserved(row + max(x-1, 0));
+        vec2 b = readObserved(row + x);
+        vec2 c = readObserved(row + min(x+1, pc.w-1));
+        ranges[i/34][i%34] = vec4(min(min(a, b), c), max(max(a, b), c));
+    }
+    barrier();
+}
+
+void verticalBounds(int col, int y, out vec4 top, out vec4 bottom) {
+    int row = int(gl_LocalInvocationID.y);
+    vec4 a = ranges[row][col], b = ranges[row+1][col], c = ranges[row+2][col];
+    vec4 d = ranges[row+3][col], e = ranges[row+4][col];
+    vec4 middle = mergeBounds(mergeBounds(b, c), d);
+    vec4 above = y == 0 ? middle : mergeBounds(mergeBounds(a, b), c);
+    vec4 below = y+1 == pc.h ? middle : mergeBounds(mergeBounds(c, d), e);
+    top = fma(vec4(pc.sy == 0 ? 0.25 : pc.sy < 0 ? 0.0 : 0.5), above - middle, middle);
+    bottom = fma(vec4(pc.sy == 0 ? 0.25 : pc.sy < 0 ? 0.5 : 0.0), below - middle, middle);
+}
+
+layout(buffer_reference, scalar, buffer_reference_align=8) buffer FloatPair { vec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align=4) buffer WordPair { u16vec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align=2) buffer BytePair { u8vec2 v[]; };
+
+void writePair(int plane, int x, int y, vec2 value) {
+    RawPlane dst = pc.io.dst[plane+1];
+    int p = y*(dst.stride/2) + x;
+    int bits = sampleBits > 0 ? sampleBits : pc.bits;
+    if (bits == 32) {
+        FloatPair(dst.address).v[p] = value;
+    } else {
+        float peak = codePeak();
+        precise vec2 code = fma(value, vec2(peak), vec2(0.5*peak)) + 0.5;
+        uvec2 raw = uvec2(clamp(code, 0.0, peak));
+        if (bits == 8) BytePair(dst.address).v[p] = u8vec2(raw);
+        else WordPair(dst.address).v[p] = u16vec2(raw);
+    }
+}
+
+void writeRow(int x, int y, vec2 a, vec2 b, vec4 l, vec4 r) {
+    int i = y*pc.w + x;
+    FloatPair pairs = FloatPair(pc.d);
+    vec2 u = pairs.v[i];
+    vec2 v = pairs.v[2*pc.w*pc.h + i];
+    float amount = pc.step*pc.stats.v[2];
+    vec2 p = fma(vec2(amount), vec2(a.x, b.x), u);
+    vec2 q = fma(vec2(amount), vec2(a.y, b.y), v);
+    if (amount > 0 && pc.margin >= 0) {
+        p = clamp(p, min(u, vec2(l.x, r.x) - pc.margin), max(u, vec2(l.z, r.z) + pc.margin));
+        q = clamp(q, min(v, vec2(l.y, r.y) - pc.margin), max(v, vec2(l.w, r.w) + pc.margin));
+    }
+    if ((pc.flags & (FRINGE | FRINGE_BP)) != 0) {
+        // Apply the guard while the pre-BP values are still in registers.
+        // This saves a round trip through two full-resolution float planes.
+        int index = 37*pc.w*pc.h + 2*i;
+        vec2 weight = vec2(pc.d.v[index], pc.d.v[index+1]);
+        bvec2 marked = greaterThan(weight, vec2(0));
+        if (any(marked)) {
+            vec2 before = 0.5*(u + v);
+            vec2 after = 0.5*(p + q), target = after;
+            if ((pc.flags & FRINGE_BP) != 0)
+                target -= weight * sign(after) * max(abs(after) - abs(before), vec2(0));
+            if ((pc.flags & FRINGE) != 0) target *= 1.0 - weight;
+            vec2 correction = mix(vec2(0), after - target, marked);
+            p -= correction;
+            q -= correction;
+        }
+    }
+    writePair(0, x, y, p);
+    writePair(1, x, y, q);
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    vec4 left = vec4(0), right = vec4(0);
+    bool enabled = pc.stats.v[2] > 0;
+    if (enabled) {
+        vec3 weights = bpMixture();
+        for (int k = 0; k < 3; ++k) {
+            if (weights[k] <= 0) continue;
+            if (k == 1) project(k, 6, weights[k], left, right);
+            else project(k, 2, weights[k], left, right);
+        }
+        if (pc.margin >= 0) prepareBounds();
+    }
+    if (x >= pc.w || y >= pc.h) return;
+
+    vec4 tl = vec4(0), tr = vec4(0), bl = vec4(0), br = vec4(0);
+    if (enabled && pc.margin >= 0) {
+        int col = int(gl_LocalInvocationID.x) + 1;
+        vec4 t, b;
+        verticalBounds(col, y, t, b);
+        tl = t;
+        bl = b;
+        if (pc.sx == 0) {
+            verticalBounds(col-1, y, tl, bl);
+            tl = fma(vec4(0.25), tl - t, t);
+            bl = fma(vec4(0.25), bl - b, b);
+        }
+        verticalBounds(col+1, y, tr, br);
+        vec4 f = vec4(pc.sx == 0 ? 0.25 : 0.5);
+        tr = fma(f, tr - t, t);
+        br = fma(f, br - b, b);
+    }
+
+    writeRow(x, 2*y, left.xy, right.xy, tl, tr);
+    writeRow(x, 2*y+1, left.zw, right.zw, bl, br);
+}

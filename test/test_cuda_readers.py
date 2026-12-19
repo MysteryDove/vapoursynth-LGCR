@@ -1,4 +1,4 @@
-"""R81 GPU ownership under concurrent CUDA readers and a Vulkan download."""
+"""R81 frame ownership across external CUDA and native Vulkan readers."""
 import gc
 import os
 
@@ -16,6 +16,9 @@ configs = [
     dict(bp=1, bpkernel="adaptive", trad=1),
     dict(bp=0, trad=2),
 ]
+if os.getenv("LGCR_TEST_MIXED") == "1":
+    configs += [dict(backend="vulkan", bp=1), dict(backend="vulkan", trad=1),
+                dict(backend="vulkan", trad=2, algo=8, bp=0)]
 length = 24
 require_async = os.getenv("LGCR_REQUIRE_ASYNC") == "1"
 sync = os.getenv("LGCR_GPU_ASYNC") == "0"
@@ -49,7 +52,9 @@ def check(bits):
     # Vulkan consumer and must continue to see the unmodified input.
     def recon(clip, cfg):
         op = core.lgcr.TRecon if "trad" in cfg else core.lgcr.Recon
-        return op(clip, backend="cuda", algo=7, kernel="spline36", **cfg)
+        options = dict(backend="cuda", algo=7, kernel="spline36")
+        options.update(cfg)
+        return op(clip, **options)
 
     gpu = [recon(shared, cfg) for cfg in configs]
     assert all(g.gpu_resident for g in gpu)
@@ -72,14 +77,19 @@ def check(bits):
             assert got.props["_R81Serial"] == i, (bits, i, k, "serial")
             if k < len(configs):
                 assert got.props["_LGCR_gpu_io"] == 1
+                backend = configs[k].get("backend", "cuda")
                 if "trad" in configs[k]:
-                    assert got.props["_LGCR_temporal_cuda"] == 1
+                    assert got.props[f"_LGCR_temporal_{backend}"] == 1
+                assert expected.props[f"_LGCR_{backend}_pipeline"] == 1
+                assert got.props[f"_LGCR_{backend}_pipeline"] == 1
                 if sync or require_async:
                     assert got.props["_LGCR_gpu_async"] == int(not sync), (bits, i, k, "async")
-                assert expected.props["_LGCR_cuda_pipeline"] == 1
-                for key in ("_LGCR_bp_cuda", "_LGCR_bp_lanczos", "_LGCR_bp_triangle", "_LGCR_bp_confidence"):
-                    if key in expected.props:
-                        assert got.props[key] == expected.props[key], (bits, i, k, key)
+                if backend == "cuda":
+                    for key in ("_LGCR_bp_cuda", "_LGCR_bp_lanczos", "_LGCR_bp_triangle", "_LGCR_bp_confidence"):
+                        if key in expected.props:
+                            assert got.props[key] == expected.props[key], (bits, i, k, key)
+                else:
+                    assert "_LGCR_bp_confidence" not in got.props
             for plane in range(3):
                 assert np.array_equal(expected[plane], got[plane]), (bits, i, k, plane)
     print("OK", bits, "bits", len(pending), "frames")

@@ -35,6 +35,34 @@ jobs:
           name: lgcr-linux-x86_64
           path: liblgcr.so
 
+  vulkan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Vulkan tools, Mesa and VapourSynth
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev glslang-tools spirv-tools mesa-vulkan-drivers
+          python -m pip install "VapourSynth==79" numpy pillow scipy "meson>=1.2" ninja
+      - name: Validate SPIR-V and compare software Vulkan with CPU
+        run: |
+          VSINCLUDE="$(python -c 'import pathlib, vapoursynth; print(pathlib.Path(vapoursynth.__file__).parent / "include")')"
+          meson setup build -Dvulkan=true -Dvsinclude="$VSINCLUDE"
+          meson compile -C build lgcr
+          for shader in build/*.spv; do
+            spirv-val --target-env vulkan1.2 --scalar-block-layout "$shader"
+          done
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)"
+          test -f "$VK_DRIVER_FILES"
+          meson test -C build --print-errorlogs vulkan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lgcr-linux-vulkan-x86_64
+          path: build/liblgcr.so
+
   neon:
     runs-on: ubuntu-24.04-arm
     steps:

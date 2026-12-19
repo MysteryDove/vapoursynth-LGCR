@@ -1,0 +1,20 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x=32, local_size_y=8) in;
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    if (x >= 2 * pc.w || y >= 2 * pc.h) return;
+    int i = 2 * pc.w * y + x, n = pc.w * pc.h;
+    vec2 uv = vec2(pc.d.v[i], pc.d.v[4*n + i]);
+    // BP applies the same suppression in its final store. With BP off
+    // there is no update to guard, only the optional fringe correction.
+    if ((pc.flags & FRINGE) != 0) {
+        float tint = 0.5 * (uv.x + uv.y);
+        uv -= tint - tint * (1 - pc.d.v[37*n + i]);
+    }
+    storeUV(0, x, y, uv.x);
+    storeUV(1, x, y, uv.y);
+}

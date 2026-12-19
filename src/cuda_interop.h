@@ -1,13 +1,12 @@
 #pragma once
 
 #include "cuda_temporal.h"
+#include "gpu_io.h"
 #include <VSVulkan4.h>
 #include <cuda_runtime_api.h>
 #include <unistd.h>
 
 #include <array>
-#include <cstdlib>
-#include <cstring>
 
 namespace lgcr {
 
@@ -53,8 +52,7 @@ class FrameTimeline {
 
     void initialize(const VSVULKANAPI *api, VSCore *core, bool adaptive, bool canExport) {
         vk = api;
-        const char *mode = std::getenv("LGCR_GPU_ASYNC");
-        if (!canExport || (mode && std::strcmp(mode, "0") == 0)) return;
+        if (!canExport || !gpuAsyncEnabled()) return;
         char error[256]{};
         timeline = vk->createGPUTimeline(core, error, sizeof(error));
         if (!timeline) return;

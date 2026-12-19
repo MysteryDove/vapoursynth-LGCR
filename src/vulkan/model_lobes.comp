@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "model.glsl"
+
+layout(local_size_x = 32, local_size_y = 4) in;
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+    bool vertical = gl_WorkGroupID.z != 0;
+    int i = vertical ? y : x, stride = vertical ? pc.w : 1;
+    if (x >= pc.w || y >= pc.h || i < 2 || i >= (vertical ? pc.h : pc.w) - 3) return;
+
+    int p = y*pc.w + x;
+    vec2 a = observedUV(p), b = observedUV(p + stride);
+    vec2 d = b - a;
+    float energy = dot(d, d);
+    if (energy <= 0.04 * 0.04) return;
+
+    // A small reversal followed by recovery on the quiet side of a strong
+    // transition indicates a negative lobe, independent of hue or polarity.
+    uint samples = 0, hits = 0;
+    for (int k = -1; k <= 1; k += 2) {
+        int anchor = k < 0 ? p : p + stride;
+        vec2 nearUV = observedUV(anchor + k*stride);
+        vec2 first = k < 0 ? a - nearUV : nearUV - b;
+        vec2 second = k * (observedUV(anchor + 2*k*stride) - nearUV);
+        float recovery = dot(second, d);
+        if (dot(first, first) >= 0.2*energy || dot(second, second) >= 0.1*energy ||
+            abs(recovery) >= 0.15*energy) continue;
+        ++samples;
+        if (dot(first, d) < -0.05*energy && recovery > 0) ++hits;
+    }
+    if (samples != 0) atomicAdd(model.samples, samples);
+    if (hits != 0) atomicAdd(model.hits, hits);
+}

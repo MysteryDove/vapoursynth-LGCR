@@ -136,7 +136,7 @@ def main():
         occ = importlib.import_module('ncu_occupancy')
     args.work.mkdir(parents=True, exist_ok=True)
     if not args.parse_only:
-        sources = ('cuda_bp.cu', 'cuda_bp.h', 'cuda_v4.cuh', 'cuda_v4.h',
+        sources = ('cuda_bp.cu', 'cuda_bp.h', 'gpu_tables.h', 'cuda_v4.cuh', 'cuda_v4.h',
                    'cuda_temporal.h', 'cuda_motion.cuh', 'cuda_fusion.cuh',
                    'cuda_bm.cuh', 'fringe_common.h', 'fringe_direction.h', 'fringe_field.h',
                    'fringe_residual.h', 'cuda_moments.cuh',

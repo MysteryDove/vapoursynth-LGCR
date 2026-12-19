@@ -24,4 +24,5 @@ option(
     description: 'nvcc -arch value',
 )
 option('tests', type: 'boolean', value: true)
-option('gpu_io', type: 'boolean', value: false, description: 'Linux VS 4.3 Vulkan/CUDA frame interop')
+option('gpu_io', type: 'boolean', value: false, description: 'VS 4.3 GPU frames for Vulkan or CUDA')
+option('vulkan', type: 'boolean', value: false, description: 'Build the Vulkan compute backend')

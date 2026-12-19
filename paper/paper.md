@@ -754,10 +754,61 @@ display were excluded.
 | Classic A15, automatic page locking | 50.9 | 444.8 | 50.4 | 440.1 |
 | R81 GPU frames | unavailable | 442.3 | unavailable | 423.0 |
 
-R81 kept pixels on the GPU, with a 12-byte model readback per spatial
+The R81 CUDA path kept pixels on the GPU, with a 12-byte model readback per spatial
 reconstruction for adaptive BP. Including upload and download in a
 separate Algo 7 run gave 185.9 frames per second. The single-image workload,
 frame reuse and memory path limit how far these timings generalize.
+
+### 3.12 Vulkan reconstruction and frame transfers
+
+The Vulkan implementation uses the same sampling tables and scene boundaries
+as CUDA. On R81 it reads the core's buffers directly, shares the center Y
+plane and writes U and V. Adaptive BP parameters stay on the device. Host
+input uses a separate transfer path. On Classic both backends register
+reused pages within a shared budget and fall back to copying when needed.
+
+We repeated the six-frame pan from Section 3.11 on the same machine with
+driver 620.73.04. Entries give median frames per second across six runs
+of 360 frames after 90 warm-up frames. Profiling was disabled. Each
+resident run ended with a counted frame downloaded after all preceding
+submissions to include the time needed to finish queued work.
+
+| 4K P16 frame path | Backend | Recon 7 | Recon 8 | TRecon 7 | TRecon 8 |
+|---|---|---:|---:|---:|---:|
+| R78 host | CUDA | 275.4 | 277.5 | 273.8 | 270.8 |
+| R78 host | Vulkan | 343.9 | 339.8 | 343.3 | 342.7 |
+| Classic A15 host | CUDA | 602.2 | 584.9 | 447.8 | 428.6 |
+| Classic A15 host | Vulkan | 560.1 | 523.5 | 426.5 | 411.9 |
+| R81 resident | CUDA | 632.0 | 596.2 | 435.9 | 414.6 |
+| R81 resident | Vulkan | 598.7 | 576.9 | 447.3 | 434.3 |
+| R81 upload and download every frame | CUDA | 188.2 | 191.9 | 186.0 | 183.8 |
+| R81 upload and download every frame | Vulkan | 191.2 | 188.1 | 186.9 | 188.9 |
+
+Separate timestamp runs isolated the main costs. With Algo 7, sharing
+column sums across a subgroup and deferring the blurred-guide comparison
+reduced the median spatial fit from 1,178 to 314 µs. Skipping whole tiles
+outside the dilated activity mask then reduced guide construction from 342
+to 139 µs and Spline36 from 296 to 215 µs. The benefit depends on the
+fraction of the frame occupied by edges. The host rates also depend on
+reuse of the six input frames. In a separate three-run check that allocated
+new input planes with a one-code change per sample, Classic Vulkan Recon 7
+delivered 338 fps including the cost of that input operation.
+
+Across 82 comparisons with the first Vulkan implementation, optimized U
+and V matched sample for sample. The cases covered pans, the original still
+at three sizes and synthetic mixtures of sharp and soft edges at six chroma
+locations. Relative to CPU, the maximum difference on this set was one
+16-bit code or 1.60 × 10⁻⁶ in float. A separate border test exposed
+cancellation when CPU interpolation used a unit fraction to recover a weak
+tensor next to a strong edge. Equal-size reconstruction now reads that
+tensor directly, including at the last row and column.
+
+Offline compilation produced no register spills across 684 CUDA kernel
+builds (CUDA 12.9 and 13.3, SM 75, 80, 86, 89, 100 and 120). Mesa RADV
+26.0 and 26.2 reported no register spills or private scratch in 1,014
+Vulkan pipeline builds, covering nine AMD targets in total. The AMD tests
+used a simulated device for compilation. All throughput figures above
+were measured on the RTX 5080.
 
 ## 4. Discussion
 
@@ -982,12 +1033,17 @@ python3 -m evaluation.fringe_lines --plugin "$LGCR_PLUGIN" --label current \
     --out build/lines --compact --no-charts
 ```
 
-The two commands write fresh measurements under `build/`. Section 3.11
-records local engineering comparisons. The intermediate builds and timing
+The two commands write fresh measurements under `build/`. Sections 3.11
+and 3.12 record local engineering comparisons. The intermediate builds and timing
 source image are outside the archive. The [downsampling tests](../test/test_downsample.py)
 check stroke bleed, phase stability and ramp error on smaller fixtures.
-The [benchmark](../test/benchmark.py) accepts `--mode throughput --preset filters`
-and a user-supplied image for measuring the current build.
+The [benchmark](../test/benchmark.py) accepts `--mode throughput` with
+`--preset v4` for Recon or `--preset filters` for TRecon. Select
+`--backend vulkan` or `--backend cuda`, supply an image and use
+`--no-profile` for throughput. On R81, `--gpu-io` keeps inputs resident
+and `--gpu-roundtrip` includes both transfers per frame. The
+[CUDA](../test/cuda_resources.py) and [RADV](../test/vulkan_resources.py)
+checks document the offline compilation procedure.
 
 ## References
 

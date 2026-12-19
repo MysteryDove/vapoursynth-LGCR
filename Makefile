@@ -56,7 +56,7 @@ all: $(TARGET)
 subprojects/highway-1.3.0/hwy/highway.h:
 	$(MESON) subprojects download highway
 
-src/cuda_bp.o: src/cuda_bp.cu src/cuda_bp.h src/bp_gain.h src/fit.h src/cuda_v4.h src/cuda_v4.cuh src/cuda_bm.cuh src/fringe_common.h src/fringe_direction.h src/fringe_field.h src/fringe_residual.h src/cuda_moments.cuh src/degradation.h src/cuda_estimate.cuh src/cuda_temporal.h src/cuda_motion.cuh src/cuda_fusion.cuh $(BUILD_CONFIG)
+src/cuda_bp.o: src/cuda_bp.cu src/cuda_bp.h src/gpu_tables.h src/bp_gain.h src/fit.h src/cuda_v4.h src/cuda_v4.cuh src/cuda_bm.cuh src/fringe_common.h src/fringe_direction.h src/fringe_field.h src/fringe_residual.h src/cuda_moments.cuh src/degradation.h src/cuda_estimate.cuh src/cuda_temporal.h src/cuda_motion.cuh src/cuda_fusion.cuh $(BUILD_CONFIG)
 	$(CUDA_ROOT)/bin/nvcc -arch=$(GPU_ARCH) -O3 -std=c++17 --expt-relaxed-constexpr -Xcompiler=-fPIC -c $< -o $@
 
 $(BUILD_CONFIG): FORCE

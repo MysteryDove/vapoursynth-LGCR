@@ -1,6 +1,6 @@
 #pragma once
 #include "cuda_bp.h"
-#include "degradation.h"
+#include "gpu_tables.h"
 #include <cstdint>
 #include <cstddef>
 #include <cmath>
@@ -18,14 +18,6 @@ inline float normalizeCode(float x, float peak, float reciprocal) {
     return fmaf(fmaf(-q, peak, x), reciprocal, q);
 }
 
-struct ReduceRow {
-    int start, taps;
-    float weight[18];
-};
-struct ExpandRow {
-    int start, active, i;
-    float weight[6], sum, fraction;
-};
 struct Surface {
     unsigned char *data;
     size_t pitch;

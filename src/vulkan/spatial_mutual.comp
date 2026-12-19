@@ -1,0 +1,76 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "spatial.glsl"
+
+layout(local_size_x = 32, local_size_y = 8) in;
+
+// Each seven-sample profile shares its normal and bilinear coordinates
+// across all three planes. The four-pixel halo covers interpolation.
+const int side = 40, rows = 16, area = side * rows;
+shared vec2 gradients[3 * area];
+
+float project(int i, vec2 normal) {
+    vec2 g = gradients[i];
+    return fma(g.x, normal.x, g.y * normal.y);
+}
+
+float profile(int i, vec2 normal, vec2 fraction) {
+    return bilinear(project(i, normal), project(i + 1, normal), project(i + side, normal),
+                    project(i + side + 1, normal), fraction);
+}
+
+float fade(float v) {
+    float t = clamp(v, 0, 1);
+    return t * t * (3 - 2 * t);
+}
+
+void main() {
+    if (!activeTile(64, 16, 3)) return;
+    ivec2 origin = ivec2(gl_WorkGroupID.xy) * ivec2(32, 8) - 4;
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = lowSize();
+    int n = planeSize();
+    for (int i = int(gl_LocalInvocationIndex); i < area; i += 256) {
+        ivec2 q = origin + ivec2(i % side, i / side);
+        gradients[i] = sobel(17 * n, q, size);
+        gradients[area + i] = sobel(8 * n, q, size);
+        gradients[2 * area + i] = sobel(9 * n, q, size);
+    }
+    barrier();
+    if (any(greaterThanEqual(p, size)) || !needsCoefficient(p)) return;
+
+    int dst = 36 * n + pixelIndex(p, pc.w);
+    int center = pixelIndex(p - origin, side);
+    precise vec3 m = vec3(0);
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            vec2 g = gradients[center + y * side + x];
+            m = fma(g.xyx, g.xyy, m);
+        }
+    }
+    float energy = m.x + m.y;
+    vec2 normal = direction(m.x - m.y, 2 * m.z, energy).xy;
+    pc.d.v[dst] = 0;
+    if (energy < 1e-10 || any(isnan(normal)) || any(isinf(normal))) return;
+
+    vec2 weight = vec2(0), moment = vec2(0), power = vec2(0);
+    for (int k = -3; k <= 3; ++k) {
+        vec2 s = fma(vec2(k), normal, vec2(p));
+        ivec2 anchor = ivec2(floor(s));
+        vec2 f = s - vec2(anchor);
+        ivec2 q = clamp(anchor - origin, ivec2(0), ivec2(side - 2, rows - 2));
+        int i = pixelIndex(q, side);
+        float a = abs(profile(i, normal, f));
+        float u = profile(i + area, normal, f);
+        float v = profile(i + 2 * area, normal, f);
+        vec2 gradient = vec2(a, sqrt(fma(u, u, v * v)));
+        weight += gradient;
+        moment = fma(vec2(k), gradient, moment);
+        power = fma(gradient, gradient, power);
+    }
+    if (min(weight.x, weight.y) < 1e-9) return;
+    vec2 width = weight * weight / (power + 1e-12);
+    float ratio = width.y / (width.x + 1e-6);
+    float shift = abs(moment.x / weight.x - moment.y / weight.y);
+    pc.d.v[dst] = fade((1.6 - ratio) / 0.4) * fade((1 - shift) / 0.5);
+}
