@@ -24,7 +24,9 @@ layout(buffer_reference, scalar, buffer_reference_align=4) readonly buffer BlurT
 layout(buffer_reference, scalar, buffer_reference_align=4) readonly buffer BPTable { BPAxis v[]; };
 layout(buffer_reference, scalar, buffer_reference_align=8) readonly buffer FrameIO {
     RawPlane src[3], dst[3];
-    F32 scratch;
+    // glslang 15 emits Aligned 4 on a 64-bit pointer load here. Pass
+    // the address as two words, as for the input and output planes.
+    uvec2 scratch;
 };
 
 const uint SPARSE = 1u, ADAPTIVE = 2u, FRAME_GATE = 4u, SOFT_GATE = 8u;

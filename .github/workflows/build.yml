@@ -45,13 +45,23 @@ jobs:
       - name: Install Vulkan tools, Mesa and VapourSynth
         run: |
           sudo apt-get update
-          sudo apt-get install -y libvulkan-dev glslang-tools spirv-tools mesa-vulkan-drivers
+          sudo apt-get install -y libvulkan-dev glslang-tools mesa-vulkan-drivers
           python -m pip install "VapourSynth==79" numpy pillow scipy "meson>=1.2" ninja
+      - name: Stage SPIRV-Tools 2026.1
+        working-directory: ${{ runner.temp }}
+        run: |
+          # The Ubuntu 24.04 validator misses under-aligned 64-bit buffer
+          # reference loads (VUID-StandaloneSpirv-PhysicalStorageBuffer64-06314).
+          curl -fsSL --retry 3 https://archive.ubuntu.com/ubuntu/pool/universe/s/spirv-tools/spirv-tools_2026.1-1_amd64.deb -o tools.deb
+          echo '24e972ed4f2e92ada6f64b32ff40550fda02038385656736af871ca3dcb2b867  tools.deb' | sha256sum -c -
+          dpkg-deb -x tools.deb spirv
+          echo "$PWD/spirv/usr/bin" >> "$GITHUB_PATH"
       - name: Validate SPIR-V and compare software Vulkan with CPU
         run: |
           VSINCLUDE="$(python -c 'import pathlib, vapoursynth; print(pathlib.Path(vapoursynth.__file__).parent / "include")')"
           meson setup build -Dvulkan=true -Dvsinclude="$VSINCLUDE"
           meson compile -C build lgcr
+          spirv-val --version
           for shader in build/*.spv; do
             spirv-val --target-env vulkan1.2 --scalar-block-layout "$shader"
           done

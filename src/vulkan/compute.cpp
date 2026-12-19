@@ -9,7 +9,7 @@ namespace {
 
 struct Axis { int start, taps, offset; };
 struct RawPlane { uint32_t lo, hi; int pitch; };
-struct FrameIO { RawPlane planes[6]; VkDeviceAddress scratch; };
+struct FrameIO { RawPlane planes[6]; uint32_t scratch[2]; };
 static_assert(offsetof(FrameIO, scratch) == 72 && sizeof(FrameIO) == 80);
 static_assert(sizeof(RawPlane) == 12 && sizeof(BPEstimate) == 12);
 static_assert(sizeof(ReduceRow) == 80 && sizeof(ExpandRow) == 44 && sizeof(estimator::BlurFilter) == 132);
@@ -98,8 +98,8 @@ void Workspace::reconstruct(Submission &sub, const LGCRData &d, const Plan &plan
                   float(d.arMargin), bm ? float(d.sigma) : 0.f, float(d.bp)};
     // Resident frames use the first 12 bytes of stats for the report.
     // Align the reusable estimator scratch to the next dvec4 boundary.
-    FrameIO io;
-    io.scratch = adaptive ? stats.address + 32 : 0;
+    const VkDeviceAddress scratch = adaptive ? stats.address + 32 : 0;
+    FrameIO io{{}, {uint32_t(scratch), uint32_t(scratch >> 32)}};
     for (int i = 0; i < 6; ++i) {
         const auto &f = i < 3 ? src : dst;
         auto addr = f.addr[i%3];
