@@ -1501,19 +1501,10 @@ void plainChromaSeparable(const LGCRData &d, const Plane &U, const Plane &V,
         const int limit = first + std::min(bandHeight, outputHeight - first);
         int last = first, left = 0, right = outputWidth;
         if (sparseDetail) {
-            // Six pixels cover the tangent (1 + stretch), bilinear taps
-            // and Nyquist step. Include the masked SIMD tail and any
-            // second row that a pair writes past the band.
-            constexpr int pad = 6, align = 2 * Backend::lanes;
-            int lo = outputWidth, hi = 0;
-            for (size_t i = workset->outputRowOffsets[std::max(0, first - pad)];
-                 i < workset->outputRowOffsets[std::min(outputHeight, limit + pad + 1)]; ++i) {
-                const auto span = workset->outputSpans[i];
-                lo = std::min(lo, span.begin);
-                hi = std::max(hi, span.end);
-            }
-            left = std::max(0, std::min(lo, hi) - pad) / align * align;
-            right = std::min(outputWidth, (hi + pad + Backend::lanes + align - 1) / align * align);
+            // A paired vertical pass can emit one row past the band.
+            const auto extent = workset->detailExtent(first, limit + 1, Backend::lanes);
+            left = extent.begin;
+            right = extent.end;
             // A cached horizontal row covers only the preceding strip.
             if (left < prevLeft || right > prevRight)
                 std::fill(cachedSourceRows.begin(), cachedSourceRows.end(), -1);

@@ -65,7 +65,7 @@ void sobelRow(const Plane &src, int y, float *gx, float *gy) {
 template <class Backend, bool SeedOnly = false>
 void sobelTensor3x3(const Plane &src, GuideMaps &maps, TensorRows &rows,
                     PipelineMetrics *metrics, uint8_t *trustSeed, float trustThreshold,
-                    int first = 0, int skip = 0) {
+                    int first = 0, int skip = 0, int seedEnd = -1) {
     Plane &jxx = maps.jxx, &jxy = maps.jxy, &jyy = maps.jyy;
     const int w = src.w, h = src.h;
     auto &gxRows = rows.gxRows, &gyRows = rows.gyRows;
@@ -92,7 +92,7 @@ void sobelTensor3x3(const Plane &src, GuideMaps &maps, TensorRows &rows,
         return slot;
     };
 
-    const int end = SeedOnly ? h : std::min(h, first + jxx.h);
+    const int end = SeedOnly ? (seedEnd < 0 ? h : seedEnd) : std::min(h, first + jxx.h);
     for (int y = first + skip; y < end; ++y) {
         const int slot0 = ensureSobelRow(std::max(0, y - 1));
         const int slot1 = ensureSobelRow(y);
@@ -362,10 +362,23 @@ std::vector<uint8_t> buildTrustMask(const GuideMaps &gm, int outW, int outH,
     return dilateTrustMask(std::move(mask), outW, outH, dilateRadius, metrics);
 }
 
-std::vector<uint8_t> dilateTrustMask(std::vector<uint8_t> mask, int outW, int outH,
-                                     int dilateRadius, PipelineMetrics *metrics) {
+static void appendActiveSpans(const uint8_t *row, int width,
+                              std::vector<SparseSpan> &spans, size_t &active) {
+    for (int x = 0; x < width;) {
+        auto *p = static_cast<const uint8_t *>(std::memchr(row + x, 1, width - x));
+        if (!p) break;
+        const int begin = int(p - row);
+        auto *q = static_cast<const uint8_t *>(std::memchr(p, 0, width - begin));
+        x = q ? int(q - row) : width;
+        spans.push_back({begin, x});
+        active += x - begin;
+    }
+}
+
+static void dilateTrustRows(std::vector<uint8_t> &mask, int outW, int outH,
+                            int dilateRadius, PipelineMetrics *metrics, SparseWorkset *workset) {
     assert(mask.size() == size_t(outW) * outH);
-    if (dilateRadius <= 0 || outW <= 0 || outH <= 0) return mask;
+    if (outW <= 0 || outH <= 0) return;
     ScopedCpuTimer dilateTimer(metrics, CpuProfileSlot::TrustDilate);
     // Each expanded horizontal run renews a column for 2r+1 rows.
     // Delay output by r rows so we can overwrite the seed in place.
@@ -394,16 +407,52 @@ std::vector<uint8_t> dilateTrustMask(std::vector<uint8_t> mask, int outW, int ou
             for (int x = 0; x < outW; ++x)
                 remaining[x] = expanded[x] ? span : Count(std::max(Count(1), remaining[x]) - 1);
             if (y >= r) {
-                auto *target = mask.data() + size_t(y - r) * outW;
+                // At equal resolution the consumer needs only spans. Reuse
+                // the expansion row instead of writing and rereading a frame.
+                auto *target = workset ? expanded.data() : mask.data() + size_t(y - r) * outW;
                 for (int x = 0; x < outW; ++x)
                     target[x] = remaining[x] != 0;
+                if (workset) {
+                    workset->outputRowOffsets[y - r] = workset->outputSpans.size();
+                    appendActiveSpans(target, outW, workset->outputSpans, workset->activeOutputPixels);
+                }
             }
         }
     };
     const uint32_t span = uint32_t(r) * 2 + 1;
     if (span <= 255) dilate(uint8_t(span));
     else dilate(span);
+}
+
+std::vector<uint8_t> dilateTrustMask(std::vector<uint8_t> mask, int outW, int outH,
+                                     int dilateRadius, PipelineMetrics *metrics) {
+    if (dilateRadius > 0)
+        dilateTrustRows(mask, outW, outH, dilateRadius, metrics, nullptr);
     return mask;
+}
+
+static void projectChromaSpans(SparseWorkset &workset, const ChromaAxis &ax,
+                               const ChromaAxis &ay, bool contiguous);
+
+SparseWorkset buildTrustWorkset(std::vector<uint8_t> seed, int width, int height,
+                                int dilateRadius, const ChromaAxis &ax, const ChromaAxis &ay,
+                                int chromaWidth, int chromaHeight, PipelineMetrics *metrics) {
+    SparseWorkset workset;
+    workset.maskWidth = workset.outputWidth = width;
+    workset.maskHeight = workset.outputHeight = height;
+    workset.chromaWidth = chromaWidth;
+    workset.chromaHeight = chromaHeight;
+    {
+        // Output span extraction is part of dilation on the fused path.
+        ScopedStageTimer timer(metrics, Stage::BuildTrustMask);
+        workset.outputRowOffsets.resize(size_t(height) + 1);
+        workset.outputIndexRowOffsets.resize(size_t(height) + 1);
+        dilateTrustRows(seed, width, height, std::max(0, dilateRadius), metrics, &workset);
+        workset.outputRowOffsets[height] = workset.outputSpans.size();
+    }
+    ScopedCpuTimer timer(metrics, CpuProfileSlot::Workset);
+    projectChromaSpans(workset, ax, ay, true);
+    return workset;
 }
 
 SparseWorkset buildSparseWorkset(std::vector<uint8_t> mask, int maskWidth,
@@ -435,15 +484,7 @@ SparseWorkset buildSparseWorkset(std::vector<uint8_t> mask, int maskWidth,
         int x = 0;
         if (!indices && maskWidth == outputWidth && maskHeight == outputHeight) {
             // Detail transfer uses spans only. Avoid a uint32 per active pixel.
-            while (x < outputWidth) {
-                auto *p = static_cast<const uint8_t *>(std::memchr(maskRow + x, 1, outputWidth - x));
-                if (!p) break;
-                const int begin = int(p - maskRow);
-                auto *q = static_cast<const uint8_t *>(std::memchr(p, 0, outputWidth - begin));
-                x = q ? int(q - maskRow) : outputWidth;
-                workset.outputSpans.push_back({begin, x});
-                workset.activeOutputPixels += x - begin;
-            }
+            appendActiveSpans(maskRow, outputWidth, workset.outputSpans, workset.activeOutputPixels);
             continue;
         }
         while (x < outputWidth) {
@@ -461,9 +502,15 @@ SparseWorkset buildSparseWorkset(std::vector<uint8_t> mask, int maskWidth,
     workset.outputRowOffsets[outputHeight] = workset.outputSpans.size();
     workset.outputIndexRowOffsets[outputHeight] = workset.outputIndices.size();
     workset.activeOutputPixels += workset.outputIndices.size();
+    projectChromaSpans(workset, ax, ay, !indices && maskWidth == outputWidth && maskHeight == outputHeight);
+    return workset;
+}
 
+static void projectChromaSpans(SparseWorkset &workset, const ChromaAxis &ax,
+                               const ChromaAxis &ay, bool contiguous) {
+    const int chromaWidth = workset.chromaWidth, chromaHeight = workset.chromaHeight;
     workset.chromaMask.assign(size_t(chromaWidth) * chromaHeight, 0);
-    for (int y = 0; y < outputHeight; ++y) {
+    for (int y = 0; y < workset.outputHeight; ++y) {
         const int cy0 = ay.chromaBilin.i0[y];
         const int cy1 = std::min(cy0 + 1, chromaHeight - 1);
         uint8_t *active0 = workset.chromaMask.data() + size_t(cy0) * chromaWidth;
@@ -471,7 +518,7 @@ SparseWorkset buildSparseWorkset(std::vector<uint8_t> mask, int maskWidth,
         for (size_t spanIndex = workset.outputRowOffsets[y];
              spanIndex < workset.outputRowOffsets[y + 1]; ++spanIndex) {
             const SparseSpan span = workset.outputSpans[spanIndex];
-            if (!indices && maskWidth == outputWidth && maskHeight == outputHeight) {
+            if (contiguous) {
                 // At equal luma size, successive bilinear footprints overlap.
                 const int first = ax.chromaBilin.i0[span.begin];
                 const int last = std::min(chromaWidth, ax.chromaBilin.i0[span.end - 1] + 2);
@@ -492,21 +539,9 @@ SparseWorkset buildSparseWorkset(std::vector<uint8_t> mask, int maskWidth,
     for (int y = 0; y < chromaHeight; ++y) {
         workset.chromaRowOffsets[y] = workset.chromaSpans.size();
         const uint8_t *row = workset.chromaMask.data() + size_t(y) * chromaWidth;
-        int x = 0;
-        while (x < chromaWidth) {
-            while (x < chromaWidth && row[x] == 0)
-                ++x;
-            const int begin = x;
-            while (x < chromaWidth && row[x] != 0) {
-                ++workset.activeChromaPixels;
-                ++x;
-            }
-            if (begin < x)
-                workset.chromaSpans.push_back({begin, x});
-        }
+        appendActiveSpans(row, chromaWidth, workset.chromaSpans, workset.activeChromaPixels);
     }
     workset.chromaRowOffsets[chromaHeight] = workset.chromaSpans.size();
-    return workset;
 }
 
 WeightTable areaWeights(int sourceSize, int targetSize, double shift) {
@@ -536,49 +571,124 @@ WeightTable areaWeights(int sourceSize, int targetSize, double shift) {
     return table;
 }
 
+#if LGCR_SIMD
+// For a 2:1 horizontal box all interior phases repeat. Work across
+// independent outputs in double precision, matching the scalar tap order.
+static void areaHalfRows(const Plane &source, double sx, const WeightTable &tx,
+                         Plane &tmp, Plane &result, bool stream, int firstRow, int endRow) {
+    const int cw = result.w;
+    const bool centered = sx == 0;
+    const auto half = hn::Set(dd, .5);
+    const auto quarter = hn::Set(dd, .25);
+    auto horizontal = [&](int y, float *dst) {
+        const float *src = source.row(y);
+        auto scalar = [&](int x) {
+            double sum = 0;
+            for (int k = 0; k < tx.sup; ++k)
+                sum += double(tx.w[size_t(x)*tx.sup+k]) * source.at(tx.start[x]+k,y);
+            dst[x] = float(sum);
+        };
+        int x = 0;
+        if (tx.start[0] < 0) scalar(x++);
+        const int end = centered ? cw : cw - 1;
+        for (; x + kDoubles <= end; x += kDoubles) {
+            const float *p = src + 2*x + tx.start[0];
+            auto a = hn::Zero(dh), b = hn::Zero(dh);
+            hn::LoadInterleaved2(dh, p, a, b);
+            auto sum = hn::Mul(hn::PromoteTo(dd, a), centered ? half : quarter);
+            sum = hn::MulAdd(hn::PromoteTo(dd, b), half, sum);
+            if (!centered) {
+                auto c = hn::Zero(dh), unused = hn::Zero(dh);
+                hn::LoadInterleaved2(dh, p+2, c, unused);
+                sum = hn::MulAdd(hn::PromoteTo(dd, c), quarter, sum);
+            }
+            hn::StoreU(hn::DemoteTo(dh, sum), dh, dst+x);
+        }
+        for (; x < cw; ++x) scalar(x);
+    };
+    if (stream) {
+        float *a = tmp.row(0), *b = tmp.row(1);
+        const auto weight = hn::Set(df, .5f);
+        for (int y = firstRow; y < endRow; ++y) {
+            horizontal(2*y, a);
+            horizontal(2*y + 1, b);
+            float *dst = result.row(y);
+            int x = 0;
+            // Match resampleV's float vector accumulation and double tail.
+            for (; x + kLanes <= cw; x += kLanes) {
+                const auto first = hn::Mul(weight, hn::LoadU(df, a+x));
+                hn::StoreU(hn::MulAdd(weight, hn::LoadU(df, b+x), first), df, dst+x);
+            }
+            for (; x < cw; ++x)
+                dst[x] = float(.5 * a[x] + .5 * b[x]);
+        }
+        return;
+    }
+    for (int y = 0; y < source.h; ++y)
+        horizontal(y, tmp.row(y));
+}
+
+GuideMaps buildP16GuideMaps(Plane &y, const uint8_t *src, ptrdiff_t stride, double shiftX,
+                            double trustSigma, FrameScratchAllocator *scratch, PipelineMetrics *metrics) {
+    const int cw = y.w / 2, ch = y.h / 2;
+    GuideMaps m, trace;
+    TensorRows rows;
+    Plane tmp;
+    WeightTable tx;
+    {
+        ScopedStageTimer timer(metrics, Stage::BuildGuideMaps);
+        m.trustSeed.resize(size_t(y.w) * y.h);
+        trace.jxx.resizeDiscard(y.w, 1);
+        trace.jyy.resizeDiscard(y.w, 1);
+        m.lc = scratchPlane(scratch, cw, ch);
+        tmp = scratchPlane(scratch, cw, 2);
+        tx = areaWeights(y.w, cw, shiftX);
+    }
+    const float threshold = float(trustSigma * trustSigma);
+    // The 3x3 tensor uses Sobel rows one pixel away, each of which
+    // needs one more input row. Preserve that lookahead across bands.
+    constexpr int band = 8;
+    int converted = 0;
+    for (int first = 0; first < y.h; first += band) {
+        const int end = std::min(first + band, y.h);
+        const int ready = std::min(end + 2, y.h);
+        if (converted < ready) {
+            ScopedStageTimer timer(metrics, Stage::ConvertInput);
+            auto dst = Plane::writableView(y.row(converted), y.w, ready - converted, y.stride);
+            planeToFloat<uint16_t>(src + converted * stride, stride, dst, y.w, dst.h, 1. / 65535, 0.);
+            converted = ready;
+        }
+        ScopedStageTimer timer(metrics, Stage::BuildGuideMaps);
+        sobelTensor3x3<NativeBackend, true>(y, trace, rows, metrics, m.trustSeed.data(),
+                                            threshold, first, 0, end);
+        ScopedCpuTimer areaTimer(metrics, CpuProfileSlot::GuideLcMap);
+        areaHalfRows(y, shiftX, tx, tmp, m.lc, true, first / 2, end / 2);
+    }
+    return m;
+}
+#endif
+
 Plane areaGuide(const Plane &source, int cw, int ch, double sx, double sy,
                 FrameScratchAllocator *scratch, bool reuseDetail) {
-    // Same-size 4:2:0 will need a full-size detail buffer later. Keep its
-    // capacity when using just the first half for this horizontal pass.
     const bool shared = reuseDetail && scratch && source.w == 2LL * cw && source.h == 2LL * ch;
-    Plane tmp = scratchPlane(scratch, shared ? source.w : cw, source.h);
-    if (shared) tmp.resizeDiscard(cw, source.h);
+#if LGCR_SIMD
+    const bool halfWidth = source.w == 2LL * cw && (sx == 0 || sx == -.5 || sx == .5);
+    // Vertically centered 4:2:0 consumes disjoint row pairs. Finish each
+    // pair while it is hot instead of reading back a half-frame temporary.
+    const bool stream = shared && halfWidth && sy == 0;
+#else
+    constexpr bool stream = false;
+#endif
+    // For other phases, reuse the future detail plane for the full pass.
+    Plane tmp = stream ? scratchPlane(scratch, cw, 2)
+                       : scratchPlane(scratch, shared ? source.w : cw, source.h);
+    if (shared && !stream) tmp.resizeDiscard(cw, source.h);
     Plane result = scratchPlane(scratch, cw, ch);
     const auto tx = areaWeights(source.w, cw, sx);
 #if LGCR_SIMD
-    // For a 2:1 horizontal box all interior phases repeat. Work across
-    // independent outputs in double precision, matching the scalar tap order.
-    if (source.w == 2 * cw && (sx == 0 || sx == -.5 || sx == .5)) {
-        const bool centered = sx == 0;
-        const auto half = hn::Set(dd, .5);
-        const auto quarter = hn::Set(dd, .25);
-        for (int y = 0; y < source.h; ++y) {
-            const float *src = source.row(y);
-            float *dst = tmp.row(y);
-            auto scalar = [&](int x) {
-                double sum = 0;
-                for (int k = 0; k < tx.sup; ++k)
-                    sum += double(tx.w[size_t(x)*tx.sup+k]) * source.at(tx.start[x]+k,y);
-                dst[x] = float(sum);
-            };
-            int x = 0;
-            if (tx.start[0] < 0) scalar(x++);
-            for (; x + kDoubles <= cw && tx.start[x] + 2*kDoubles + (centered ? 0 : 2) <= source.w;
-                 x += kDoubles) {
-                const float *p = src + tx.start[x];
-                auto a = hn::Zero(dh), b = hn::Zero(dh);
-                hn::LoadInterleaved2(dh, p, a, b);
-                auto sum = hn::Mul(hn::PromoteTo(dd, a), centered ? half : quarter);
-                sum = hn::MulAdd(hn::PromoteTo(dd, b), half, sum);
-                if (!centered) {
-                    auto c = hn::Zero(dh), unused = hn::Zero(dh);
-                    hn::LoadInterleaved2(dh, p+2, c, unused);
-                    sum = hn::MulAdd(hn::PromoteTo(dd, c), quarter, sum);
-                }
-                hn::StoreU(hn::DemoteTo(dh, sum), dh, dst+x);
-            }
-            for (; x < cw; ++x) scalar(x);
-        }
+    if (halfWidth) {
+        areaHalfRows(source, sx, tx, tmp, result, stream, 0, ch);
+        if (stream) return result;
     } else
 #endif
         resampleH(source, tmp, tx);
@@ -689,9 +799,9 @@ std::array<Plane, 3> buildYcMaps(const LGCRData *owner, const Plane &Y, int cw, 
     return out;
 }
 
-static std::array<Plane, 2> buildYcFiltered420Pair(
-    const LGCRData *owner, const Plane &Y, int cw, int ch,
-    double shiftX, double shiftY, FrameScratchAllocator *scratch) {
+std::array<Plane, 2> buildYcFiltered420Pair(
+    const LGCRData *owner, const Plane &Y, int cw, int ch, double shiftX, double shiftY,
+    PipelineMetrics *metrics, FrameScratchAllocator *scratch, const GuideRowsReady &ready) {
     LGCRData bilinear = owner ? *owner : LGCRData{};
     bilinear.kernel = Kernel::Bilinear;
     bilinear.kp1 = bilinear.kp2 = 0.0;
@@ -776,7 +886,7 @@ static std::array<Plane, 2> buildYcFiltered420Pair(
     };
 
     std::vector<const float *> rows0(hy0->sup), rows1(hy1->sup);
-    for (int y = 0; y < ch; ++y) {
+    auto emitRow = [&](int y) {
         const float *weights0 = hy0->w.data() + size_t(y) * hy0->sup;
         const float *weights1 = hy1->w.data() + size_t(y) * hy1->sup;
         for (int tap = 0; tap < hy0->sup; ++tap)
@@ -818,6 +928,18 @@ static std::array<Plane, 2> buildYcFiltered420Pair(
             target0[x] = static_cast<float>(value0);
             target1[x] = static_cast<float>(value1);
         }
+    };
+    // Keep the active guide rows hot for the affine fit. Later refinement
+    // still needs the complete planes, so only the traversal order changes.
+    for (int y = 0; y < ch;) {
+        const int end = ready ? y + std::min(8, ch - y) : ch;
+        {
+            ScopedCpuTimer timer(metrics, CpuProfileSlot::AffineCandidatePair);
+            for (; y < end; ++y)
+                emitRow(y);
+        }
+        if (ready)
+            ready(out, end);
     }
     return out;
 }
@@ -828,8 +950,7 @@ std::array<Plane, 2> buildYcFilteredMaps(
     FrameScratchAllocator *scratch) {
     if (Y.w == 2 * cw && Y.h == 2 * ch &&
         std::fabs(rw - 2.0) < 1e-12 && std::fabs(rh - 2.0) < 1e-12) {
-        ScopedCpuTimer timer(metrics, CpuProfileSlot::AffineCandidatePair);
-        return buildYcFiltered420Pair(owner, Y, cw, ch, shiftX, shiftY, scratch);
+        return buildYcFiltered420Pair(owner, Y, cw, ch, shiftX, shiftY, metrics, scratch);
     }
     std::array<Plane, 2> out;
 

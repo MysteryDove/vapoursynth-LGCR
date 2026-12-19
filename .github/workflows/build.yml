@@ -39,6 +39,10 @@ jobs:
           meson test -C build --print-errorlogs
           make check VSINCLUDE="$VSINCLUDE" PYTHON=python -j"$(nproc)"
           make asan-check VSINCLUDE="$VSINCLUDE" PYTHON=python -j"$(nproc)"
+          # Catch explicit SIMD FMA where scalar BP honors disabled contraction.
+          meson setup build-strict -Dvsinclude="$VSINCLUDE" \
+            -Dcpp_args="-ffp-contract=off -DLGCR_TEST_NO_CONTRACT"
+          meson test -C build-strict --print-errorlogs v4 v4_scalar
 
   vulkan:
     runs-on: ubuntu-24.04

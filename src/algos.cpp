@@ -2,6 +2,7 @@
 #include "tensor_simd.h"
 #include "window.h"
 #include "bp_gain.h"
+#include "fringe.h"
 
 #include <array>
 #include <cassert>
@@ -671,7 +672,7 @@ inline int bpSlot(int y) { return y & (bpSlots - 1); }
 // All same-size 420 apertures have stride two. Fuse the horizontal
 // decimation with vertical filtering, avoiding a full intermediate frame.
 void bpResidualRow(const Plane &out, const Plane &src, Plane &r,
-                   bool left, const WeightTable &wy, int y, float *line) {
+                   bool left, const WeightTable &wy, int y, float *line, float area) {
     const float *a = out.row(std::max(0, wy.start[y]));
     const float *b = out.row(wy.start[y] + 1);
     const float *c = out.row(std::min(out.h - 1, wy.start[y] + 2));
@@ -686,12 +687,12 @@ void bpResidualRow(const Plane &out, const Plane &src, Plane &r,
     float *dst = r.row(bpSlot(y));
     const float *s = src.row(y);
     if (left) {
-        dst[0] = s[0] - (2*line[0] + line[1]) / 3;
+        dst[0] = area * (s[0] - (2*line[0] + line[1]) / 3);
         for (int i = 1; i < src.w; ++i)
-            dst[i] = s[i] - .25f*(line[2*i-1] + 2*line[2*i] + line[2*i+1]);
+            dst[i] = area * (s[i] - .25f*(line[2*i-1] + 2*line[2*i] + line[2*i+1]));
     } else {
         for (int i = 0; i < src.w; ++i)
-            dst[i] = s[i] - .5f*(line[2*i] + line[2*i+1]);
+            dst[i] = area * (s[i] - .5f*(line[2*i] + line[2*i+1]));
     }
 }
 
@@ -744,17 +745,25 @@ void bpBoundsRow(const Plane &src, int y, Plane &lo, Plane &hi) {
 // With left siting, the even samples hit the zeros of the triangle or
 // Lanczos kernel except at the center. Skip those taps in SIMD interiors
 // (sin(n*pi) in the reference table can leave tiny rounding residuals).
+// Accumulate each forward prediction directly into the residual. The
+// transpose still writes a row for the following vertical projection.
 template<int Taps, bool Up, bool Left = false>
 void bpHorizontal(const float *s, int width, float *d, const WeightTable &t,
+                  const float *source = nullptr, float weight = 0.f,
                   [[maybe_unused]] float *phases = nullptr) {
     constexpr int border = 2*Taps;
     const int end = t.n-border;
+    if constexpr (!Up) assert(source && phases);
+    auto store = [&](int i, float sum) {
+        if constexpr (Up) d[i] = sum;
+        else d[i] += weight * (source[i] - sum);
+    };
     auto edge = [&](int i) {
         const float *weights = t.w.data() + size_t(i)*Taps;
         float sum = 0;
         for (int j = 0; j < Taps; ++j)
             sum += s[std::clamp(t.start[i]+j, 0, width-1)]*weights[j];
-        d[i] = sum;
+        store(i, sum);
     };
     int i = 0;
     for (; i < std::min(t.n, border); ++i) edge(i);
@@ -811,14 +820,17 @@ void bpHorizontal(const float *s, int width, float *d, const WeightTable &t,
                         sum = hn::MulAdd(hn::Set(df, w[k]), hn::LoadU(df, even + offset), sum);
                     sum = hn::MulAdd(hn::Set(df, w[k+1]), hn::LoadU(df, odd + offset), sum);
                 }
-                hn::StoreU(sum, df, d + i);
+                const auto error = hn::Sub(hn::LoadU(df, source + i), sum);
+                // Follow the scalar residual's contraction policy even with FMA available.
+                const auto correction = hn::Mul(hn::Set(df, weight), error);
+                hn::StoreU(hn::Add(hn::LoadU(df, d + i), correction), df, d + i);
             }
 #endif
             for (; i < end; ++i) {
                 float a = 0;
                 for (int k = 0; k < Taps; ++k)
                     a += w[k]*s[first+2*(i-border)+k];
-                d[i] = a;
+                store(i, a);
             }
         }
     }
@@ -869,7 +881,7 @@ struct BPFilter {
 
     template<int Taps>
     void downRow(const Plane &out, const Plane &src, Plane &r, Plane &work, int j) {
-        float *pred = work.row(0), *line = work.row(1);
+        float *line = work.row(1);
         const float *w = y.w.data()+size_t(j)*Taps;
         const float *a[Taps];
         for (int k = 0; k < Taps; ++k)
@@ -879,11 +891,10 @@ struct BPFilter {
             for (int k = 0; k < Taps; ++k) v += w[k]*a[k][i];
             line[i] = v;
         }
-        if (left) bpHorizontal<Taps,false,true>(line,out.w,pred,x,work.row(2));
-        else bpHorizontal<Taps,false>(line,out.w,pred,x,work.row(2));
         const float *s = src.row(j);
         float *dst = r.row(bpSlot(j));
-        for (int i = 0; i < r.w; ++i) dst[i] += weight*(s[i]-pred[i]);
+        if (left) bpHorizontal<Taps, false, true>(line, out.w, dst, x, s, weight, work.row(2));
+        else bpHorizontal<Taps, false>(line, out.w, dst, x, s, weight, work.row(2));
     }
 
     void append(const Plane &r, int j, BPVertical &vertical, int channel) {
@@ -916,7 +927,7 @@ using BPFilters = std::array<BPFilter, 2>;
 template<bool Left, bool Clamp, bool Mixed = false>
 void bpApply(Plane &out, const Plane &src, const Plane &r, Plane &lo, Plane &hi,
              const LGCRData &d, float gain, BPFilters &filters, float area,
-             int channel, int j, Plane &work) {
+             int channel, int j, Plane &work, Plane *strip) {
     const int n = r.w;
     const float margin = float(d.arMargin);
     float *low = work.row(1), *high = low + n;
@@ -948,7 +959,8 @@ void bpApply(Plane &out, const Plane &src, const Plane &r, Plane &lo, Plane &hi,
             blend(low, lo.row(j & 1), lo.row(k & 1), fy);
             blend(high, hi.row(j & 1), hi.row(k & 1), fy);
         }
-        float *dst = out.row(y);
+        float *input = out.row(y);
+        float *dst = strip ? strip->row(y & 1) : input;
         BPVertical vertical;
         if constexpr (Mixed) {
             for (auto &f : filters)
@@ -964,7 +976,7 @@ void bpApply(Plane &out, const Plane &src, const Plane &r, Plane &lo, Plane &hi,
                 __attribute__((always_inline))
 #endif
             {
-                const float base = dst[x];
+                const float base = input[x];
                 if constexpr (Mixed) step = area*step + alt[x];
                 float value = base + gain * step;
                 if constexpr (Clamp) {
@@ -1016,7 +1028,7 @@ void bpApply(Plane &out, const Plane &src, const Plane &r, Plane &lo, Plane &hi,
                         return hn::Min(hn::Max(mx, base), hn::Max(hn::Min(mn, base), v));
                     };
                     FloatVec even, odd;
-                    hn::LoadInterleaved2(df, dst + 2*i, even, odd);
+                    hn::LoadInterleaved2(df, input + 2*i, even, odd);
                     even = write(even, hn::ConcatEven(df,b,a), hn::LoadU(df,delta+i), -1, Left ? 0.f : .25f);
                     odd = write(odd, hn::ConcatOdd(df,b,a), blendX(delta,1,Left ? .5f : 0.f), 1, Left ? .5f : .25f);
                     hn::StoreInterleaved2(even, odd, df, dst + 2*i);
@@ -1044,7 +1056,8 @@ void bpApply(Plane &out, const Plane &src, const Plane &r, Plane &lo, Plane &hi,
 
 void backProject(const BPEstimate &model, const Plane &activity,
                  Plane &outU, Plane &outV, const Plane &u, const Plane &v,
-                 const LGCRData &d, FrameScratchAllocator *scratch, PipelineMetrics *metrics) {
+                 const LGCRData &d, FrameScratchAllocator *scratch, PipelineMetrics *metrics,
+                 const BPOutput16 *packed) {
     const bool left = d.shiftX < 0;
     const float area = std::max(0.f, 1.f-model.lanczos-model.triangle);
     BPFilters filters = {{{model.lanczos, BPKernel::Lanczos, d, scratch},
@@ -1053,17 +1066,19 @@ void backProject(const BPEstimate &model, const Plane &activity,
     // Eight slots cover the seven-row residual window with one spare.
     Plane ru = scratchPlane(scratch, u.w, bpSlots), rv = scratchPlane(scratch, u.w, bpSlots);
     const bool mixed = model.lanczos > 0 || model.triangle > 0;
-    // Forward prediction, vertical line and phase split reuse the
-    // update's delta, paired hulls and alternate correction, respectively.
+    // The area pass, vertical line and phase split reuse the update's
+    // delta, paired hulls and alternate correction, respectively.
     // Each of these fits in one full-width row, regardless of stride.
     assert(outU.w == 2*u.w && outU.h == 2*u.h);
     Plane work = scratchPlane(scratch, outU.w, mixed ? 3 : 2);
     auto residual = [&](const Plane &out, const Plane &src, Plane &r, int y) {
-        if (area > 0) bpResidualRow(out, src, r, left, wy, y, work.row(0));
+        // Seed the row with the weighted area error. Each other kernel
+        // adds its own error in place, preserving the original sum order.
+        if (area > 0)
+            bpResidualRow(out, src, r, left, wy, y, work.row(0), area);
+        else
+            std::fill_n(r.row(bpSlot(y)), r.w, 0.f);
         if (!mixed) return;
-        float *dst = r.row(bpSlot(y));
-        if (area == 0) std::fill_n(dst, r.w, 0.f);
-        else for (int x = 0; x < r.w; ++x) dst[x] *= area;
         for (auto &f : filters) {
             if (f.weight <= 0) continue;
             if (f.x.sup == 4) f.downRow<4>(out, src, r, work, y);
@@ -1097,11 +1112,19 @@ void backProject(const BPEstimate &model, const Plane &activity,
         }
     }
     const float gain = float(d.bp)*model.gain;
+    // A residual row finalizes two full-width rows. Quantize them while
+    // hot using the normal conversion so all backends retain its rounding.
+    Plane strip[2];
+    size_t nextFringe = 0;
+    if (packed)
+        for (auto &plane : strip)
+            plane = scratchPlane(scratch, outU.w, 2);
     auto apply = [&](Plane &out, const Plane &src, const Plane &r, int channel, int j) {
         Plane &lo = low[channel], &hi = high[channel];
+        Plane *target = packed ? &strip[channel] : nullptr;
         auto update = [&](auto phase, auto clamp) {
-            if (mixed) bpApply<phase, clamp, true>(out, src, r, lo, hi, d, gain, filters, area, channel, j, work);
-            else bpApply<phase, clamp>(out, src, r, lo, hi, d, gain, filters, area, channel, j, work);
+            if (mixed) bpApply<phase, clamp, true>(out, src, r, lo, hi, d, gain, filters, area, channel, j, work, target);
+            else bpApply<phase, clamp>(out, src, r, lo, hi, d, gain, filters, area, channel, j, work, target);
         };
         if (d.arMargin >= 0) {
             if (left) update(std::true_type{}, std::true_type{});
@@ -1121,6 +1144,17 @@ void backProject(const BPEstimate &model, const Plane &activity,
         ScopedCpuTimer timer(metrics, CpuProfileSlot::BPUpdate);
         apply(outU, u, ru, 0, j);
         apply(outV, v, rv, 1, j);
+        if (packed) {
+            // Guard and suppress in float after both channels have been corrected.
+            if (packed->fringe)
+                nextFringe = applyFringe(*packed->fringe, strip[0], strip[1],
+                                         d.fringeBP, d.fringe, 2*j, nextFringe);
+            for (int c = 0; c < 2; ++c) {
+                const auto stride = packed->stride[c];
+                floatToPlane<uint16_t>(strip[c], packed->plane[c] + 2*j*stride,
+                                       stride, outU.w, 2, 65535., 32767.5, 0, 65535);
+            }
+        }
     }
 }
 
@@ -1638,21 +1672,41 @@ static inline void consumeSparseBlock(const double *sums, int x, int y, int coun
 }
 #endif
 
+struct SparseAffineRows {
+    static constexpr int momentCount = 16;
+    struct Hull { float minU, maxU, minV, maxV; };
+    std::vector<double> sums;
+    std::vector<int> counts;
+    std::vector<Hull> hulls;
+
+    explicit SparseAffineRows(int width)
+        : sums(size_t(width) * momentCount), counts(width), hulls(width) {}
+};
+
 void affineSparseFixed5(const Plane &cb, const Plane &cr,
                         const std::array<const Plane *, 3> &yc,
                         double eps, double epsSig, const SparseWorkset &workset,
-                        AffineMaps &m, PipelineMetrics *metrics) {
-    constexpr int momentCount = 16;
+                        AffineMaps &m, PipelineMetrics *metrics,
+                        SparseAffineRows &rows, int begin, int end) {
+    constexpr int momentCount = SparseAffineRows::momentCount;
     const int width = cb.w, height = cb.h;
-    const auto functionStart = std::chrono::steady_clock::now();
-    uint64_t consumeNs = 0;
-    std::vector<double> rowSums(size_t(width) * momentCount);
-    auto row = [&](int x) { return rowSums.data() + size_t(x) * momentCount; };
-    std::vector<int> counts(width);
-    struct Hull { float minU, maxU, minV, maxV; };
-    std::vector<Hull> hulls(width);
+    using Clock = std::chrono::steady_clock;
+    const auto functionStart = metrics ? Clock::now() : Clock::time_point{};
+    uint64_t consumeNs = 0, medianNs = 0;
+    auto row = [&](int x) { return rows.sums.data() + size_t(x) * momentCount; };
+    auto &counts = rows.counts;
+    auto &hulls = rows.hulls;
+    using Hull = SparseAffineRows::Hull;
 
-    for (int y = 0; y < height; ++y) {
+    for (int y = begin; y < end; ++y) {
+        // Share the three guide rows with the 5x5 windows below. Detail
+        // interpolation still needs the median outside the active spans.
+        const auto medianStart = metrics ? Clock::now() : Clock::time_point{};
+        affineMedianRow(yc, y, m.degradedLuma);
+        if (metrics)
+            medianNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                Clock::now() - medianStart).count();
+
         // The workset covers both bilinear taps at every active output.
         // SIMD loads start at the first tap and can read past the end of
         // a span. Initialize only this lookahead, never the whole gap.
@@ -1795,7 +1849,6 @@ void affineSparseFixed5(const Plane &cb, const Plane &cr,
             for (; x < span.end; ++x) scalar(x);
         }
 
-        using Clock = std::chrono::steady_clock;
         const auto consumeStart = metrics ? Clock::now() : Clock::time_point{};
         for (size_t spanIndex = workset.chromaRowOffsets[y];
              spanIndex < workset.chromaRowOffsets[y + 1]; ++spanIndex) {
@@ -1878,8 +1931,9 @@ void affineSparseFixed5(const Plane &cb, const Plane &cr,
         const uint64_t totalNs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - functionStart).count());
-        metrics->add(CpuProfileSlot::AffineRolling,
-                     totalNs > consumeNs ? totalNs - consumeNs : 0);
+        metrics->add(CpuProfileSlot::AffineFinalizeMedian, medianNs);
+        metrics->add(CpuProfileSlot::AffineWindowMoments, totalNs - medianNs);
+        metrics->add(CpuProfileSlot::AffineRolling, totalNs - medianNs - consumeNs);
         metrics->add(CpuProfileSlot::AffineConsume, consumeNs);
     }
 }
@@ -1895,8 +1949,9 @@ static int nyquistLevels(double ratio) {
 
 class VerticalNyquistPipeline {
 public:
-    VerticalNyquistPipeline(int width, int height, int levelCount, Plane &output)
-        : width_(width), height_(height), output_(output) {
+    VerticalNyquistPipeline(int width, int height, int levelCount, Plane &output,
+                            const SparseWorkset *workset)
+        : width_(width), height_(height), output_(output), workset_(workset) {
         levels_.reserve(levelCount);
         for (int pass = 0; pass < levelCount; ++pass) {
             const int step = 1 << pass;
@@ -1953,20 +2008,23 @@ private:
         const float *top = state.ring.row(topY % state.ring.h);
         const float *middle = state.ring.row(y % state.ring.h);
         const float *bottom = state.ring.row(bottomY % state.ring.h);
-        float *target = level + 1 == levels_.size()
-            ? output_.row(y) : state.scratch.row(0);
-        int x = 0;
+        const bool final = level + 1 == levels_.size();
+        float *target = final ? output_.row(y) : state.scratch.row(0);
+        const auto extent = final && workset_
+            ? workset_->detailExtent(y, y + 1, NativeBackend::lanes)
+            : SparseSpan{0, width_};
+        int x = extent.begin;
 #if LGCR_SIMD
         const FloatVec quarter = hn::Set(df, 0.25f);
         const FloatVec half = hn::Set(df, 0.5f);
-        for (; x + kLanes <= width_; x += kLanes) {
+        for (; x + kLanes <= extent.end; x += kLanes) {
             const FloatVec upper = hn::Mul(quarter, hn::LoadU(df, top + x));
             const FloatVec center = hn::Mul(half, hn::LoadU(df, middle + x));
             const FloatVec lower = hn::Mul(quarter, hn::LoadU(df, bottom + x));
             hn::StoreU(hn::Add(hn::Add(upper, center), lower), df, target + x);
         }
 #endif
-        for (; x < width_; ++x)
+        for (; x < extent.end; ++x)
             target[x] = 0.25f * top[x] + 0.5f * middle[x] + 0.25f * bottom[x];
         if (level + 1 < levels_.size())
             pushLevel(level + 1, y, target);
@@ -1975,14 +2033,16 @@ private:
     int width_ = 0;
     int height_ = 0;
     Plane &output_;
+    const SparseWorkset *workset_;
     std::vector<Level> levels_;
 };
 
 struct DetailRowPipeline {
-    DetailRowPipeline(const Plane &source, double rw, double rh, Plane &output, bool profile)
+    DetailRowPipeline(const Plane &source, double rw, double rh, Plane &output, bool profile,
+                      const SparseWorkset *workset)
         : y(source), xLevels(nyquistLevels(rw)), horizontal0(xLevels ? source.w : 0, 1),
           horizontal1(xLevels > 1 ? source.w : 0, 1),
-          vertical(source.w, source.h, nyquistLevels(rh), output), profile(profile) {}
+          vertical(source.w, source.h, nyquistLevels(rh), output, workset), profile(profile) {}
 
     static void consume(void *opaque, int py, const float *reconstructed) {
         static_cast<DetailRowPipeline *>(opaque)->consume(py, reconstructed);
@@ -2144,11 +2204,40 @@ AffineMaps buildAffineMaps(const LGCRData *d, const Plane &y, const Plane &cb,
     const double epsSig = (0.25 * d->sigma) * (0.25 * d->sigma);
     // Candidate encoder degradations (unknown D: accept only stable conclusions).
     // buildGuideMaps already produced the exact box candidate for this geometry.
+    const bool haveBox = guideMaps && guideMaps->lc.w == cw && guideMaps->lc.h == ch;
+    const bool sparseRoi = workset && workset->chromaWidth == cw &&
+        workset->chromaHeight == ch && !workset->chromaDenseFallback();
+    const bool prune = d->usesCompetingModels() && d->soft && d->fallback;
+    // P8/P16 conversion bounds Y to [0,1] and UV to [-0.5,0.5].
+    // At 2:1 the box and triangle are convex, and the B=0, C=0.6
+    // cubic has tap L1 norm < 1.23 per axis at all six sitings.
+    // Thus 1.23^2 < 2 and we can skip five full-plane scans.
+    const auto *fmt = d->viIn ? &d->viIn->format : nullptr;
+    const bool bounded420 = fmt && fmt->sampleType == stInteger &&
+        fmt->bitsPerSample == 8 * fmt->bytesPerSample && d->area &&
+        rw == 2 && rh == 2 && y.w == 2LL * cw && y.h == 2LL * ch;
+    m.degradedLuma = scratchPlane(scratch, cw, ch);
+    if (sparseRoi && haveBox && prune && bounded420) {
+        m.possibleFit.resize(size_t(cw) * ch);
+        SparseAffineRows rows(cw);
+        int next = 0;
+        auto consume = [&](const std::array<Plane, 2> &pair, int ready) {
+            // A 5x5 window needs two more rows unless clipped at the bottom.
+            const int end = ready == ch ? ch : ready - 2;
+            const std::array<const Plane *, 3> guides{{&guideMaps->lc, &pair[0], &pair[1]}};
+            affineSparseFixed5(cb, cr, guides, eps, epsSig, *workset, m, metrics, rows, next, end);
+            next = end;
+        };
+        m.guides = buildYcFiltered420Pair(
+            d, y, cw, ch, d->shiftX, d->shiftY, metrics, scratch, consume);
+        return m;
+    }
+
     std::array<Plane, 3> ownedCandidates;
     std::array<Plane, 2> temporary;
     auto &filteredCandidates = d->usesCompetingModels() ? m.guides : temporary;
     std::array<const Plane *, 3> yc{};
-    if (guideMaps && guideMaps->lc.w == cw && guideMaps->lc.h == ch) {
+    if (haveBox) {
         filteredCandidates = buildYcFilteredMaps(
             d, y, cw, ch, rw, rh, d->shiftX, d->shiftY, metrics, scratch);
         yc = {{&guideMaps->lc, &filteredCandidates[0], &filteredCandidates[1]}};
@@ -2157,25 +2246,15 @@ AffineMaps buildAffineMaps(const LGCRData *d, const Plane &y, const Plane &cb,
             d, y, cw, ch, rw, rh, d->shiftX, d->shiftY, metrics);
         yc = {{&ownedCandidates[0], &ownedCandidates[1], &ownedCandidates[2]}};
     }
-    m.degradedLuma = scratchPlane(scratch, cw, ch);
     auto canPrune = [&] {
-        return d->usesCompetingModels() && d->soft && d->fallback && boundedGuide(cb) && boundedGuide(cr) &&
-               boundedGuide(*yc[0]) && boundedGuide(*yc[1]) && boundedGuide(*yc[2]);
+        return prune && (bounded420 || (boundedGuide(cb) && boundedGuide(cr) &&
+            boundedGuide(*yc[0]) && boundedGuide(*yc[1]) && boundedGuide(*yc[2])));
     };
-    const bool sparseRoi = workset && workset->chromaWidth == cw &&
-        workset->chromaHeight == ch && !workset->chromaDenseFallback();
     if (sparseRoi) {
         if (canPrune())
             m.possibleFit.resize(size_t(cw) * ch);
-        {
-            ScopedCpuTimer timer(metrics, CpuProfileSlot::AffineFinalizeMedian);
-            for (int cy = 0; cy < ch; ++cy)
-                affineMedianRow(yc, cy, m.degradedLuma);
-        }
-        {
-            ScopedCpuTimer timer(metrics, CpuProfileSlot::AffineWindowMoments);
-            affineSparseFixed5(cb, cr, yc, eps, epsSig, *workset, m, metrics);
-        }
+        SparseAffineRows rows(cw);
+        affineSparseFixed5(cb, cr, yc, eps, epsSig, *workset, m, metrics, rows, 0, ch);
         return m;
     }
     const int r = 2;
@@ -2273,15 +2352,16 @@ void buildDetailMap(const LGCRData *d, const Plane &y, int cw, int ch,
     if (!d->radial && d->outW == y.w && d->outH == y.h) {
         const auto start = std::chrono::steady_clock::now();
         m.detail = scratchPlane(scratch, y.w, y.h);
-        DetailRowPipeline pipeline(y, rw, rh, m.detail, metrics != nullptr);
         LGCRData sourceD = *d;
         sourceD.outW = y.w;
         sourceD.outH = y.h;
         // Only trim where bounded luma and unit Nyquist steps give a
         // fixed halo for the subsequent tangent filter.
-        const bool trim = workset && !workset->outputDenseFallback() &&
+        const bool trim = workset && workset->outputWidth == y.w && workset->outputHeight == y.h &&
+            !workset->outputDenseFallback() &&
             d->viIn && d->viIn->format.sampleType == stInteger && d->stretch <= 2. &&
             rw == 2. && rh == 2. && y.w <= (1 << 23) && y.h <= (1 << 23);
+        DetailRowPipeline pipeline(y, rw, rh, m.detail, metrics != nullptr, trim ? workset : nullptr);
         plainPlaneRows(&sourceD, m.degradedLuma, y.w, y.h, cw, ch,
                        DetailRowPipeline::consume, &pipeline, trim ? workset : nullptr);
         m.degradedLuma.clear();

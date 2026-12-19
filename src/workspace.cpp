@@ -85,13 +85,11 @@ FrameWorkspaceLease FrameWorkspacePool::acquire(int workerCount) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         workerLimit_ = std::max(1, workerCount);
-        while (int(idle_.size()) > workerLimit_) {
-            const auto largest = std::max_element(
-                idle_.begin(), idle_.end(), [](const auto &left, const auto &right) {
-                    return left->retainedBytes() < right->retainedBytes();
-                });
-            idleBytes_ -= (*largest)->retainedBytes();
-            idle_.erase(largest);
+        if (int(idle_.size()) > workerLimit_) {
+            const auto keep = idle_.end() - workerLimit_;
+            for (auto it = idle_.begin(); it != keep; ++it)
+                idleBytes_ -= (*it)->retainedBytes();
+            idle_.erase(idle_.begin(), keep);
         }
         if (!idle_.empty()) {
             workspace = std::move(idle_.back());
@@ -108,15 +106,30 @@ void FrameWorkspacePool::release(std::unique_ptr<FrameWorkspace> workspace) {
     if (!workspace)
         return;
     std::lock_guard<std::mutex> lock(mutex_);
-    const size_t workspaceBudget = idleBudgetBytes_ / size_t(workerLimit_);
-    workspace->trimTo(workspaceBudget);
+    if (idleBytes_ >= idleBudgetBytes_)
+        return;
+
+    // A host can configure many more workers than it has frames in flight.
+    // Share the budget and allow late returns after a worker limit reduction
+    // to replace a smaller workspace if they fit.
+    const bool full = int(idle_.size()) >= workerLimit_;
+    const size_t replaced = full ? idle_.front()->retainedBytes() : 0;
+    const size_t available = idleBudgetBytes_ - idleBytes_ + replaced;
+    workspace->trimTo(available);
     const size_t bytes = workspace->retainedBytes();
-    const bool withinBudget = bytes <= idleBudgetBytes_ &&
-        idleBytes_ <= idleBudgetBytes_ - bytes;
-    if (withinBudget && int(idle_.size()) < workerLimit_) {
-        idleBytes_ += bytes;
-        idle_.push_back(std::move(workspace));
-    }
+    if (bytes <= replaced || bytes > available)
+        return;
+    if (full)
+        idle_.erase(idle_.begin());
+
+    // Keep the largest workspace at the back so a trimmed return cannot
+    // force repeated allocations on subsequent serial requests.
+    const auto pos = std::upper_bound(
+        idle_.begin(), idle_.end(), bytes, [](size_t value, const auto &entry) {
+            return value < entry->retainedBytes();
+        });
+    idle_.insert(pos, std::move(workspace));
+    idleBytes_ += bytes - replaced;
 }
 
 FrameWorkspaceLease::~FrameWorkspaceLease() {

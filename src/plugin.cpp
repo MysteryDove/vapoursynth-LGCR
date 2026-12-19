@@ -24,7 +24,7 @@ using namespace lgcr;
 
 static bool profilingEnabled();
 static void writeProfile(VSFrame *frame, const PipelineMetrics &metrics,
-                         uint64_t totalNs, const VSAPI *vsapi);
+                         uint64_t totalNs, const VSAPI *vsapi, bool packedByBP = false);
 
 // Keep the existing FP32 parameter rounding, but reject non-finite input
 // before saturation could turn infinity into a very large finite setting.
@@ -206,8 +206,9 @@ static bool profilingEnabled() {
 }
 
 static void writeProfile(VSFrame *frame, const PipelineMetrics &metrics,
-                         uint64_t totalNs, const VSAPI *vsapi) {
+                         uint64_t totalNs, const VSAPI *vsapi, bool packedByBP) {
     VSMap *props = vsapi->getFramePropertiesRW(frame);
+    vsapi->mapSetInt(props, "_LGCR_bp_packed_output", packedByBP, maReplace);
     for (size_t i = 0; i < stageCount; ++i) {
         const Stage stage = static_cast<Stage>(i);
         const std::string key = "_LGCR_" + std::string(stageName(stage)) + "_us";
@@ -406,9 +407,29 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
     Plane &y = isFloat ? yView : workspace.sourceY;
     Plane &cb = isFloat ? uView : workspace.sourceU;
     Plane &cr = isFloat ? vView : workspace.sourceV;
+    const bool sameSize = d->outW == sw && d->outH == sh;
+    // The competing model keeps source luma live through detail transfer.
+    const bool refine = d->usesCompetingModels() && d->strength > 0 && (cw != sw || ch != sh);
+    // Same-size detail transfer consumes the tensor once, in display order.
+    // Sparse selection still needs the full trust seed before that pass.
+    const bool streamTensor = refine && sameSize && d->sigma > 0 &&
+                              sw <= (1 << 23) && sh <= (1 << 23);
+    GuideMaps gm;
+#if LGCR_SIMD
+    const bool fuseGuide = streamTensor && d->sparse && d->area && !d->radial &&
+                           !d->cudaRequested && !isFloat && fmt->bitsPerSample == 16 &&
+                           sw == 2LL * cw && sh == 2LL * ch && d->shiftY == 0;
+    if (fuseGuide) {
+        y.resizeDiscard(sw, sh);
+        gm = buildP16GuideMaps(y, vsapi->getReadPtr(src, 0), vsapi->getStride(src, 0),
+                               d->shiftX, d->sigma, &workspace.scratch, metrics);
+    }
+#else
+    constexpr bool fuseGuide = false;
+#endif
     {
         ScopedStageTimer timer(metrics, Stage::ConvertInput);
-        readInputPlane(y, src, 0, sw, sh, fmt, vsapi);
+        if (!fuseGuide) readInputPlane(y, src, 0, sw, sh, fmt, vsapi);
         readInputPlane(cb, src, 1, cw, ch, fmt, vsapi);
         readInputPlane(cr, src, 2, cw, ch, fmt, vsapi);
     }
@@ -430,7 +451,6 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
     const double rh = double(sh) / ch;
 
     // Output frame
-    const bool sameSize = d->outW == sw && d->outH == sh;
     const VSFrame *planeSources[3] = { sameSize ? src : nullptr, nullptr, nullptr };
     const int sourcePlanes[3] = { 0, 0, 0 };
     VSFrame *dst = vsapi->newVideoFrame2(
@@ -489,19 +509,12 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
 
     // Guide maps from the SOURCE luma (see recon.cpp for why output-space
     // was tried and rejected); Lc footprint also from the source plane.
-    GuideMaps gm;
     SparseWorkset sparseWorkset;
     bool hasSparseWorkset = false;
-    // The competing model keeps source luma live through detail transfer.
-    const bool refine = d->usesCompetingModels() && d->strength > 0 && (cw != sw || ch != sh);
-    // Same-size detail transfer consumes the tensor once, in display order.
-    // Sparse selection still needs the full trust seed before that pass.
-    const bool streamTensor = refine && sameSize && d->sigma > 0 &&
-                              sw <= (1 << 23) && sh <= (1 << 23);
     std::shared_ptr<const ChromaAxis> frameAxisX, frameAxisY;
     if (d->strength > 0.0) {
         const double trustThreshold = d->algo == 4 ? 0.25 * d->sigma : d->sigma;
-        {
+        if (!fuseGuide) {
             ScopedStageTimer timer(metrics, Stage::BuildGuideMaps);
             gm = buildGuideMaps(y, y, cw, ch, rw, rh, d->shiftX, d->shiftY,
                                 metrics, d->sparse ? trustThreshold : -1.0,
@@ -513,26 +526,30 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
         if (d->sparse) {
             assert(!streamTensor || gm.trustSeed.size() == size_t(sw) * sh);
             const int dil = int(std::ceil(d->support * std::max(rw, rh))) + 8;
-            std::vector<uint8_t> trustMask;
-            {
-                ScopedStageTimer timer(metrics, Stage::BuildTrustMask);
-                // No later stage needs the original seed. Recycle its full frame.
-                trustMask = gm.trustSeed.empty()
-                    ? buildTrustMask(gm, sw, sh, trustThreshold, dil, metrics)
-                    : dilateTrustMask(std::move(gm.trustSeed), sw, sh, dil, metrics);
+            frameAxisX = cachedChromaAxis(d, sw, d->outW, rw, d->shiftX);
+            frameAxisY = cachedChromaAxis(d, sh, d->outH, rh, d->shiftY);
+            if (streamTensor) {
+                sparseWorkset = buildTrustWorkset(std::move(gm.trustSeed), sw, sh, dil,
+                                                  *frameAxisX, *frameAxisY, cw, ch, metrics);
+            } else {
+                std::vector<uint8_t> trustMask;
+                {
+                    ScopedStageTimer timer(metrics, Stage::BuildTrustMask);
+                    trustMask = gm.trustSeed.empty()
+                        ? buildTrustMask(gm, sw, sh, trustThreshold, dil, metrics)
+                        : dilateTrustMask(std::move(gm.trustSeed), sw, sh, dil, metrics);
+                }
+                ScopedCpuTimer workTimer(metrics, CpuProfileSlot::Workset);
+                sparseWorkset = buildSparseWorkset(
+                    std::move(trustMask), sw, sh, d->outW, d->outH,
+                    *frameAxisX, *frameAxisY, cw, ch, d->algo != 6 && !d->usesCompetingModels());
             }
             if (metrics) {
                 metrics->addWork(Stage::BuildTrustMask, uint64_t(sw) * sh);
-                metrics->sparseTotalPixels += trustMask.size();
-                metrics->sparseActivePixels += static_cast<uint64_t>(
-                    std::count(trustMask.begin(), trustMask.end(), uint8_t{1}));
+                metrics->sparseTotalPixels += uint64_t(sw) * sh;
+                metrics->sparseActivePixels += sameSize ? sparseWorkset.activeOutputPixels
+                    : std::count(sparseWorkset.mask.begin(), sparseWorkset.mask.end(), uint8_t{1});
             }
-            frameAxisX = cachedChromaAxis(d, sw, d->outW, rw, d->shiftX);
-            frameAxisY = cachedChromaAxis(d, sh, d->outH, rh, d->shiftY);
-            ScopedCpuTimer workTimer(metrics, CpuProfileSlot::Workset);
-            sparseWorkset = buildSparseWorkset(
-                std::move(trustMask), sw, sh, d->outW, d->outH,
-                *frameAxisX, *frameAxisY, cw, ch, d->algo != 6 && !d->usesCompetingModels());
             hasSparseWorkset = true;
         }
         uint64_t mutualPixels = uint64_t(cw) * ch;
@@ -900,10 +917,19 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
         collaborativeChromaFilter(y, cOutU, cOutV, float(d->sigma), metrics);
     }
 
+    // The estimator reads only the source. A vetoed frame needs neither
+    // the refinement activity map nor a guard against BP restoring fringes.
+    BPEstimate model;
+    if (needsBackProjection) {
+        ScopedStageTimer timer(metrics, Stage::BackProject);
+        ScopedCpuTimer estimateTimer(metrics, CpuProfileSlot::V4Estimate);
+        model = estimateDegradation(*d, y, cb, cr);
+    }
+    const bool applyBP = needsBackProjection && model.gain > 0;
     Plane activity;
     if (refine) {
         ScopedStageTimer timer(metrics, Stage::ApplyGuidedCorrection);
-        refineCompetingModels(needsBackProjection && d->adaptiveBP ? &activity : nullptr,
+        refineCompetingModels(applyBP && d->adaptiveBP ? &activity : nullptr,
                               *d, y, cb, cr, cOutU, cOutV, gm.lc, af,
                               hasSparseWorkset ? &sparseWorkset : nullptr, &workspace.scratch, metrics);
         if (metrics)
@@ -913,38 +939,47 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
     }
 
     FringeMask fringeMask;
-    if (d->fringe || (d->fringeBP && needsBackProjection)) {
+    if (d->fringe || (d->fringeBP && applyBP)) {
         ScopedStageTimer timer(metrics, Stage::ApplyGuidedCorrection);
+        ScopedCpuTimer detectTimer(metrics, CpuProfileSlot::FringeDetect);
         detectFringe(y, cOutU, cOutV, cb, cr, d->shiftX, d->shiftY, fringeMask);
     }
 
     // Back-projection data consistency: re-downsample the reconstruction and
     // return a fraction of the residual, D_h(C + delta) ~= C_src.
+    bool packedByBP = false;
     if (needsBackProjection) {
         ScopedStageTimer timer(metrics, Stage::BackProject);
-        BPEstimate model;
-        {
-            ScopedCpuTimer estimateTimer(metrics, CpuProfileSlot::V4Estimate);
-            model = estimateDegradation(*d, y, cb, cr);
-        }
         if (d->bpKernel != BPKernel::Area) {
             vsapi->mapSetFloat(props, "_LGCR_bp_lanczos", model.lanczos, maReplace);
             vsapi->mapSetFloat(props, "_LGCR_bp_triangle", model.triangle, maReplace);
             vsapi->mapSetFloat(props, "_LGCR_bp_confidence", model.gain, maReplace);
         }
-        if (model.gain > 0)
-            backProject(model, activity, cOutU, cOutV, cb, cr, *d, &workspace.scratch, metrics);
+        if (applyBP) {
+            BPOutput16 packed{};
+            packedByBP = !isFloat && fmt->bitsPerSample == 16;
+            if (packedByBP) {
+                if (!fringeMask.empty())
+                    packed.fringe = &fringeMask;
+                for (int p = 0; p < 2; ++p) {
+                    packed.plane[p] = vsapi->getWritePtr(dst, p + 1);
+                    packed.stride[p] = vsapi->getStride(dst, p + 1);
+                }
+            }
+            backProject(model, activity, cOutU, cOutV, cb, cr, *d, &workspace.scratch, metrics,
+                        packedByBP ? &packed : nullptr);
+        }
         if (metrics)
             metrics->addWork(Stage::BackProject, 2 * uint64_t(cw) * ch, 8 * uint64_t(cw) * ch);
     }
 
     // Work on the final chroma so the consistency step cannot undo the correction.
-    if (!fringeMask.empty()) {
+    if (!packedByBP && !fringeMask.empty()) {
         ScopedStageTimer timer(metrics, Stage::ApplyGuidedCorrection);
         applyFringe(fringeMask, cOutU, cOutV, d->fringeBP, d->fringe);
     }
 
-    if (!isFloat || d->bm) {
+    if (!packedByBP && (!isFloat || d->bm)) {
         ScopedStageTimer timer(metrics, Stage::ConvertOutput);
         for (int p = 0; p < 2; ++p) {
             const Plane &cOut = (p == 0) ? cOutU : cOutV;
@@ -961,15 +996,15 @@ static const VSFrame *VS_CC lgcrGetFrame(int n, int activationReason, void *inst
                                        d->outW, d->outH, outScale, outOffset,
                                        0, uint16_t((1 << fmt->bitsPerSample) - 1));
         }
-        if (metrics)
-            metrics->addWork(Stage::ConvertOutput,
-                             2 * uint64_t(d->outW) * d->outH);
     }
 
     if (metrics) {
+        // Fused P16 conversion still processes both planes. Its time belongs to BP.
+        if (!isFloat || d->bm)
+            metrics->addWork(Stage::ConvertOutput, 2 * uint64_t(d->outW) * d->outH);
         const auto totalNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - frameStart).count();
-        writeProfile(dst, *metrics, static_cast<uint64_t>(totalNs), vsapi);
+        writeProfile(dst, *metrics, static_cast<uint64_t>(totalNs), vsapi, packedByBP);
     }
 
     vsapi->freeFrame(src);

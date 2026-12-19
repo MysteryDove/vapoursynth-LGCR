@@ -288,6 +288,7 @@ enum class CpuProfileSlot : uint8_t {
     SharpenUV,
     MotionSearch,
     TemporalFusion,
+    FringeDetect,
     DetailTransfer,
 };
 
@@ -337,6 +338,7 @@ constexpr std::string_view cpuProfileSlotName(CpuProfileSlot slot) {
     case CpuProfileSlot::SharpenUV:                   return "sharpen_uv";
     case CpuProfileSlot::MotionSearch:                return "motion_search";
     case CpuProfileSlot::TemporalFusion:              return "temporal_fusion";
+    case CpuProfileSlot::FringeDetect:                return "fringe_detect";
     case CpuProfileSlot::DetailTransfer:              return "detail_transfer";
     }
     return "unknown";

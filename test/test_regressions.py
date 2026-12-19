@@ -2,9 +2,12 @@
 """Safety and correctness regressions for Recon and TRecon."""
 import os
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import vapoursynth as vs
+
+from benchmark import bp_output_sample, bp_output_summary, compare_profiles, frame_profile
 
 core = vs.core
 core.num_threads = 2
@@ -23,6 +26,29 @@ def arrays(frame):
 def assert_finite(frame, label):
     for p in range(3):
         assert np.isfinite(np.asarray(frame[p])).all(), f"{label}: non-finite plane {p}"
+
+
+def test_profile_accounting():
+    # The two component medians sum to 4, whereas the paired median is 11.
+    samples = []
+    for bp, output in ((1, 10), (2, 2), (10, 1)):
+        frame = SimpleNamespace(props={
+            "_LGCR_backProject_us": bp, "_LGCR_output_conversion_us": output,
+            "_LGCR_bp_packed_output": 0, "_LGCR_cpu_fringe_detect_us": 3,
+        })
+        stages, _, _, cpu = frame_profile(frame)
+        assert cpu["fringe_detect"] == 3 and sum(stages.values()) == bp + output
+        samples.append(bp_output_sample(frame, stages))
+    prior = bp_output_summary(samples)
+    assert prior == {"bp_output_median_us": 11, "bp_packed_output": 0}
+    prior["stage_median_us"] = {"backProject": 2, "output_conversion": 2, "buildDetail": 4}
+    packed = {"bp_output_us": 5.5, "bp_packed_output": 1}
+    current = bp_output_summary([packed])
+    current["stage_median_us"] = {"backProject": 5.5, "output_conversion": 0, "buildDetail": 2}
+    compare_profiles(current, prior)
+    assert current["bp_output_speedup"] == 2 and current["stage_speedup"] == {"buildDetail": 2}
+    assert bp_output_summary([{}]) == {}
+    assert bp_output_summary([packed, samples[0]])["bp_packed_output"] is None
 
 
 def test_degenerate_axes():
@@ -167,6 +193,7 @@ def test_444_identity():
     print("TRecon 444 strength=0 identity: OK")
 
 
+test_profile_accounting()
 test_degenerate_axes()
 test_invalid_taps()
 test_retired_algorithms()

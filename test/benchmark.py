@@ -57,7 +57,7 @@ CPU_SLOTS = (
     "affine_rolling", "affine_consume", "detail_reconstruct",
     "v4_soft", "v4_fit", "v4_direction", "v4_apply", "v4_estimate", "workset",
     "detail_nyquist", "detail_transfer", "bp_forward", "bp_attenuate", "bp_update",
-    "sharpen_y", "sharpen_uv", "motion_search", "temporal_fusion",
+    "sharpen_y", "sharpen_uv", "motion_search", "temporal_fusion", "fringe_detect",
 )
 
 KERNELS = (
@@ -343,6 +343,51 @@ def frame_profile(frame):
     return profile, pixels, taps, cpu
 
 
+def bp_output_sample(frame, stages):
+    # Packed P16 output is timed inside BP. Keep the pair outside stage_us
+    # so consumers that sum all stages count each timer only once.
+    if ("_LGCR_backProject_us" not in frame.props or
+            "_LGCR_output_conversion_us" not in frame.props):
+        return {}
+    return {
+        "bp_output_us": stages["backProject"] + stages["output_conversion"],
+        "bp_packed_output": frame.props.get("_LGCR_bp_packed_output"),
+    }
+
+
+def bp_output_summary(samples):
+    # Stage medians can come from different frames. Sum before taking p50.
+    values = [s["bp_output_us"] for s in samples if "bp_output_us" in s]
+    if not values or len(values) != len(samples):
+        return {}
+    modes = {s.get("bp_packed_output") for s in samples}
+    return {
+        "bp_output_median_us": percentile(values, 50),
+        "bp_packed_output": modes.pop() if len(modes) == 1 else None,
+    }
+
+
+def compare_profiles(summary, prior):
+    old = prior.get("bp_output_median_us", 0.0)
+    new = summary.get("bp_output_median_us", 0.0)
+    if old > 0 and new > 0:
+        summary["bp_output_baseline_us"] = old
+        summary["bp_output_speedup"] = old / new
+
+    # Separate stage timings are comparable only with a known, matching
+    # packing mode. Legacy summaries have no flag and may lack paired samples.
+    packed = summary.get("bp_packed_output")
+    same_mode = packed is not None and packed == prior.get("bp_packed_output")
+    stages = summary["stage_median_us"]
+    summary["stage_baseline_us"] = prior.get("stage_median_us", {})
+    summary["stage_speedup"] = {
+        stage: float(value) / stages[stage]
+        for stage, value in summary["stage_baseline_us"].items()
+        if (same_mode or stage not in ("backProject", "output_conversion"))
+        and float(value) > 0.0 and stages.get(stage, 0.0) > 0.0
+    }
+
+
 def first_line(command):
     try:
         output = subprocess.check_output(command, text=True, stderr=subprocess.STDOUT)
@@ -473,6 +518,7 @@ def run_async_window(node, start_frame, inflight, duration, collect_profiles, dr
                     stages.update({key[6:-3]: float(frame.props[key]) for key in frame.props
                                    if key.startswith("_LGCR_vk_") and key.endswith("_us")})
                 sample["stage_us"] = stages
+                sample.update(bp_output_sample(frame, stages))
                 sample["cpu_profile_us"] = cpu_profile
                 sample["plugin_total_ms"] = float(
                     frame.props.get("_LGCR_total_us", 0.0)) / 1000.0
@@ -574,6 +620,7 @@ def run_throughput_case(node, case, args):
         "completion_latency_p50_ms": percentile(latencies, 50),
         "completion_latency_p95_ms": percentile(latencies, 95),
         "plugin_total_median_ms": percentile(plugin_total_samples, 50),
+        **bp_output_summary(samples),
         "stage_median_us": {
             stage: percentile(values, 50) if values else 0.0
             for stage, values in stage_samples.items()
@@ -793,6 +840,7 @@ def main():
                     summary["speedup"] = speedup
                     summary["scaling_efficiency"] = (
                         speedup / (args.threads / reference_threads))
+                    compare_profiles(summary, prior)
                 print(json.dumps(summary, sort_keys=True), file=output, flush=True)
                 del node, source
                 continue
@@ -808,6 +856,7 @@ def main():
             wall_samples = []
             plugin_total_samples = []
             stage_samples = {stage: [] for stage in STAGES}
+            bp_output_samples = []
             cpu_samples = {slot: [] for slot in CPU_SLOTS}
             scalar_errors = []
             checksums = []
@@ -824,6 +873,8 @@ def main():
                 wall_ns = time.perf_counter_ns() - start
                 rss_after = memory_kib("VmRSS")
                 stages, stage_pixels, stage_taps, cpu_profile = frame_profile(frame)
+                bp_output = bp_output_sample(frame, stages)
+                bp_output_samples.append(bp_output)
                 plugin_total_ms = float(frame.props.get("_LGCR_total_us", 0.0)) / 1000.0
                 digest = checksum(frame)
                 error = None
@@ -855,6 +906,7 @@ def main():
                     "wall_ms": wall_ms,
                     "plugin_total_ms": plugin_total_ms,
                     "stage_us": stages,
+                    **bp_output,
                     "stage_pixels": stage_pixels,
                     "stage_taps": stage_taps,
                     "cpu_profile_us": cpu_profile,
@@ -881,6 +933,7 @@ def main():
                 "min_ms": min(wall_samples),
                 "plugin_total_median_ms": (
                     float(np.median(plugin_total_samples)) if not args.no_profile else None),
+                **bp_output_summary(bp_output_samples),
                 "stage_median_us": {
                     stage: float(np.median(values)) for stage, values in stage_samples.items()
                 },
@@ -896,14 +949,7 @@ def main():
                 old = float(prior["median_ms"])
                 summary["baseline_ms"] = old
                 summary["speedup"] = old / summary["median_ms"]
-                prior_stages = prior.get("stage_median_us", {})
-                summary["stage_baseline_us"] = prior_stages
-                summary["stage_speedup"] = {
-                    stage: float(value) / summary["stage_median_us"][stage]
-                    for stage, value in prior_stages.items()
-                    if stage in summary["stage_median_us"] and
-                    float(value) > 0.0 and summary["stage_median_us"][stage] > 0.0
-                }
+                compare_profiles(summary, prior)
                 prior_checksums = prior.get("checksums", [])
                 if prior_checksums:
                     common = min(len(prior_checksums), len(checksums))

@@ -5,22 +5,20 @@
 
 namespace lgcr {
 
-// Store only the samples that passed the detector. The BP kernel streams
-// in place, so preserving the pre-update chroma here avoids a frame copy.
-struct FringeSample {
-    int x, y;
-    float before, weight;
-};
-using FringeMask = std::vector<FringeSample>;
-
-inline void applyFringe(const FringeMask &mask, Plane &u, Plane &v, bool guard, bool suppress) {
-    for (const auto &sample : mask) {
-        float &a = u.row(sample.y)[sample.x], &b = v.row(sample.y)[sample.x];
+// Detection emits samples in row order. Resume at the next untouched
+// sample when BP finishes the following pair of rows.
+inline size_t applyFringe(const FringeMask &mask, Plane &u, Plane &v, bool guard, bool suppress,
+                          int firstRow = 0, size_t next = 0) {
+    for (; next < mask.size() && mask[next].y < firstRow + u.h; ++next) {
+        const auto &sample = mask[next];
+        const int row = sample.y - firstRow;
+        float &a = u.row(row)[sample.x], &b = v.row(row)[sample.x];
         const float after = .5f * (a + b);
         const float delta = fringeDelta(sample.before, after, sample.weight, guard, suppress);
         a -= delta;
         b -= delta;
     }
+    return next;
 }
 
 // A narrow highlight can carry a magenta lobe on one side and a green

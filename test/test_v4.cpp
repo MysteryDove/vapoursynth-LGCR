@@ -3,7 +3,7 @@
 #include "lgcr.h"
 #include "cuda_v4.h"
 #include "fit.h"
-#include "fringe_common.h"
+#include "fringe.h"
 #include <cstdio>
 
 using namespace lgcr;
@@ -234,12 +234,178 @@ static bool checkMotionSearch() {
     return true;
 }
 
+// On a zero estimate both forward errors are exactly 7/16. Accumulating
+// 0.4f * error into the rounded area term gives 7/16 with separate ops
+// and one ULP more with FMA. At left-sited even pixels the normalized
+// transpose preserves either result, including across SIMD boundaries.
+static bool checkBPRounding() {
+    constexpr int w = 67;
+    constexpr float sample = 7.f / 16;
+    LGCRData d;
+    d.outW = 2*w;
+    d.outH = 2;
+    d.shiftX = -.5;
+    d.shiftY = 0;
+    d.bp = 1;
+    d.arMargin = -1;
+    d.adaptiveBP = false;
+    Plane u(w, 1), v(w, 1), a(2*w, 2), b(2*w, 2);
+    std::fill_n(u.row(0), w, sample);
+    std::fill_n(v.row(0), w, -sample);
+    for (int y = 0; y < 2; ++y) {
+        std::fill_n(a.row(y), 2*w, 0.f);
+        std::fill_n(b.row(y), 2*w, 0.f);
+    }
+    backProject({0.f, .4f, 1.f}, {}, a, b, u, v, d, nullptr);
+    // Define LGCR_TEST_NO_CONTRACT for builds with -ffp-contract=off.
+#ifdef LGCR_TEST_NO_CONTRACT
+    const float upper = sample;
+#else
+    const float upper = std::nextafter(sample, 1.f);
+#endif
+    for (int x = 0; x < 2*w; x += 2)
+        for (float value : {a.at(x, 0), -b.at(x, 0)})
+            if (value != sample && value != upper) {
+                std::fprintf(stderr, "BP rounding at x=%d, got %.9g, expected %.9g to %.9g\n",
+                             x, value, sample, upper);
+                return false;
+            }
+    return true;
+}
+
+// A normalized transpose must preserve a constant residual. Compute the
+// forward model on the untouched frame to catch stale or overwritten rows
+// when the streaming pass wraps its ring or drains an odd final row.
+static bool checkBPForward() {
+    constexpr int w = 67;
+    LGCRData d;
+    d.outW = 2*w;
+    d.bp = 1;
+    d.arMargin = -1;
+    d.adaptiveBP = false;
+    for (int h : {1, 2, 7, 8, 9, 18, 19}) {
+        d.outH = 2*h;
+        Plane base(2*w, 2*h), tmp(2*w, h), u(w, h), v(w, h);
+        for (int y = 0; y < base.h; ++y)
+            for (int x = 0; x < base.w; ++x)
+                base.at(x, y) = ((17*x + 43*y + x*y) % 127 - 63) / 256.f;
+        auto project = [&](BPKernel kernel) {
+            Plane low(w, h);
+            resampleV(base, tmp, bpWeights(base.h, d.shiftY, kernel));
+            resampleH(tmp, low, bpWeights(base.w, d.shiftX, kernel));
+            return low;
+        };
+        for (double sx : {-.5, 0.})
+            for (double sy : {-.5, 0., .5}) {
+                d.shiftX = sx;
+                d.shiftY = sy;
+                const auto l = project(BPKernel::Lanczos), t = project(BPKernel::Triangle);
+                for (float weight : {0.f, .5f, 1.f}) {
+                    for (int y = 0; y < h; ++y)
+                        for (int x = 0; x < w; ++x) {
+                            const float value = weight*l.at(x, y) + (1-weight)*t.at(x, y);
+                            u.at(x, y) = value + .0625f;
+                            v.at(x, y) = value - .03125f;
+                        }
+                    Plane a = base, b = base;
+                    backProject({weight, 1-weight, 1.f}, {}, a, b, u, v, d, nullptr);
+                    for (int y = 0; y < base.h; ++y)
+                        for (int x = 0; x < base.w; ++x)
+                            if (!(std::abs(a.at(x, y) - base.at(x, y) - .0625f) < 5e-7f &&
+                                  std::abs(b.at(x, y) - base.at(x, y) + .03125f) < 5e-7f)) {
+                                std::fprintf(stderr, "BP forward at (%d,%d) h=%d shift=(%g,%g) lanczos=%g\n",
+                                             x, y, h, sx, sy, weight);
+                                return false;
+                            }
+                }
+            }
+    }
+    return true;
+}
+
+// Exercise both sides of an eight-row guide batch and leave whole bands
+// empty. The reference builds all candidates before fitting and writes
+// the full detail plane. Only the active output should be sampled.
+static bool checkSparseBands(LGCRData d, const Plane &y, const Plane &u, const Plane &v,
+                             const GuideMaps &gm, const ChromaAxis &ax, const ChromaAxis &ay) {
+    d.sparse = true;
+    d.stretch = 2;
+    std::vector<uint8_t> mask(size_t(y.w) * y.h);
+    for (int row : {0, 15, 16, 17, y.h - 1}) {
+        const int x = (row * 13) % (y.w - 11);
+        std::fill_n(mask.data() + size_t(row) * y.w + x, 11, 1);
+        mask[size_t(row + 1) * y.w - 1] = 1;
+    }
+    const auto work = buildSparseWorkset(std::move(mask), y.w, y.h, y.w, y.h, ax, ay, u.w, u.h, false);
+    VSVideoInfo vi{};
+    vi.format.sampleType = stInteger;
+    vi.format.bytesPerSample = 2;
+    vi.format.bitsPerSample = 16;
+    auto run = [&](const VSVideoInfo *info) {
+        d.viIn = info;
+        auto af = buildAffineMaps(&d, y, u, v, u.w, u.h, 2, 2, nullptr, &gm, &work);
+        buildDetailMap(&d, y, u.w, u.h, 2, 2, af, nullptr, nullptr, &work);
+        std::array<Plane, 2> out{{Plane(y.w, y.h), Plane(y.w, y.h)}};
+        detailTransfer(&d, out[0], out[1], af, gm, ax, ay, nullptr, 0, 0, &work, nullptr, &u, &v);
+        return out;
+    };
+    const auto ref = run(nullptr), actual = run(&vi);
+    for (int p : {0, 1})
+        for (int row = 0; row < y.h; ++row)
+            if (std::memcmp(ref[p].row(row), actual[p].row(row), y.w * sizeof(float))) {
+                std::fprintf(stderr, "Sparse band mismatch at w=%d row=%d plane=%d\n", y.w, row, p);
+                return false;
+            }
+    return true;
+}
+
+// Compare direct P16 output with a full float BP pass followed by conversion.
+// Unequal pitches and sentinel padding catch swapped strides and tail writes.
+static bool checkBPOutput16(const LGCRData &d, const Plane &activity, Plane a, Plane b,
+                            const Plane &u, const Plane &v, const BPEstimate &model) {
+    for (int y = 0; y < a.h; ++y) {
+        a.row(y)[a.w - 1] = -.9f;
+        b.row(y)[b.w - 1] = .9f;
+    }
+    Plane refU = a, refV = b;
+    backProject(model, activity, refU, refV, u, v, d, nullptr);
+    std::vector<uint16_t> got[2];
+    BPOutput16 packed{};
+    FringeMask mask;
+    if (d.fringe || d.fringeBP) {
+        // Include both sides of a strip boundary, a large gap and the last row.
+        mask = {{0, 0, .01f, .9f}, {1, 1, 0, .5f},
+                {3, 2, .02f, .8f}, {4, a.h - 1, .04f, .7f}};
+        applyFringe(mask, refU, refV, d.fringeBP, d.fringe);
+        packed.fringe = &mask;
+    }
+    for (int p : {0, 1}) {
+        const int pitch = a.w + (p ? 5 : 11);
+        got[p].assign(pitch * a.h, 0xcafe);
+        packed.plane[p] = reinterpret_cast<uint8_t *>(got[p].data());
+        packed.stride[p] = pitch * sizeof(uint16_t);
+    }
+    backProject(model, activity, a, b, u, v, d, nullptr, nullptr, &packed);
+    for (int p : {0, 1}) {
+        std::vector<uint16_t> ref(got[p].size(), 0xcafe);
+        floatToPlane<uint16_t>(p ? refV : refU, reinterpret_cast<uint8_t *>(ref.data()),
+                               packed.stride[p], a.w, a.h, 65535., 32767.5, 0, 65535);
+        if (ref != got[p]) {
+            std::fprintf(stderr, "P16 BP mismatch: w=%d shift=(%g,%g) ar=%g lanczos=%g plane=%d\n",
+                         a.w, d.shiftX, d.shiftY, d.arMargin, model.lanczos, p);
+            return false;
+        }
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     const bool raw = argc == 2 && !std::strcmp(argv[1], "--raw");
     if (!raw && !checkTensorBands()) return 5;
     if (!raw && (!checkFringeBudget() || !checkFringeGuard())) return 6;
     if (!raw && !checkGuideTie()) return 7;
     if (!raw && !checkMotionSearch()) return 8;
+    if (!raw && (!checkBPForward() || !checkBPRounding())) return 10;
     // Check CUDA integer unpack even on hosts without a CUDA SDK. Include
     // the entire storage range, not only the nominal codes at each depth.
     for (int bits = 8; bits <= 16; ++bits) {
@@ -291,9 +457,23 @@ int main(int argc, char **argv) {
                 auto af = buildAffineMaps(&d, y, u, v, w, h, 2, 2, nullptr, &gm);
                 buildDetailMap(&d, y, w, h, 2, 2, af, nullptr);
                 auto ax = cachedChromaAxis(&d, W, W, 2, sx), ay = cachedChromaAxis(&d, H, H, 2, sy);
+                if (!raw && !checkSparseBands(d, y, u, v, gm, *ax, *ay)) return 11;
                 detailTransfer(&d, a, b, af, gm, *ax, *ay, nullptr, 0, 0);
                 refineCompetingModels(&activity, d, y, u, v, a, b, gm.lc, af, nullptr, nullptr);
                 const auto m = estimateDegradation(d, y, u, v);
+                if (!raw) {
+                    LGCRData opts = d;
+                    for (double margin : {-1., 0.}) {
+                        opts.arMargin = margin;
+                        for (auto model : {BPEstimate{}, BPEstimate{.5f, .25f, 1.f}}) {
+                            for (bool fringe : {false, true}) {
+                                opts.fringeBP = opts.fringe = fringe;
+                                if (!checkBPOutput16(opts, activity, a, b, u, v, model))
+                                    return 9;
+                            }
+                        }
+                    }
+                }
                 if (m.gain > 0) {
                     backProject(m, activity, a, b, u, v, d, nullptr);
                     ++projected;

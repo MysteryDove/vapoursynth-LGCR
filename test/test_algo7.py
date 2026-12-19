@@ -8,6 +8,7 @@ from evaluation.common import SITING, degrade_scene, downsample_matrix, downsamp
 from evaluation.fringe_temporal import stabilize
 from evaluation.run import CORE, ROOT, frame_uv, make_420_clip
 
+os.environ["LGCR_PROFILE"] = "1"
 CORE.std.LoadPlugin(os.environ.get("LGCR_PLUGIN", str(ROOT / "liblgcr.so")))
 
 
@@ -64,7 +65,10 @@ def bp_reference(base, uv, sx, sy, bp, adaptive, margin, activity=0, weights=(1,
 def test_adjoint():
     rng = np.random.default_rng(14)
     for loc, (sx, sy, _) in SITING.items():
-        for h, w in [(2, 2), (2, 16), (20, 2), (4, 4), (18, 34), (32, 48), (34, 230)]:
+        # At widths 110/112/114 the 12-tap forward pass has 7/8/9
+        # interior samples. Check both transpose phases across the SIMD tail.
+        for h, w in [(2, 2), (2, 16), (20, 2), (4, 4), (18, 34), (32, 48),
+                     (14, 110), (16, 112), (18, 114), (34, 230)]:
             y = rng.random((h, w), dtype='f')
             uv = rng.uniform(-.35, .35, (2, h//2, w//2)).astype('f')
             clip = make_420_clip(y, *uv, loc)
@@ -198,6 +202,25 @@ def test_adaptive():
     frame = CORE.lgcr.Recon(src,algo=7,taps=4,bp=1,bpkernel='adaptive').get_frame(0)
     assert frame.props['_LGCR_bp_confidence'] == 0
     np.testing.assert_array_equal(recon(src),np.stack([frame[1],frame[2]]))
+    # A vetoed BP pass still needs to write both P16 chroma planes.
+    src16 = src.resize.Point(format=vs.YUV420P16, dither_type="none")
+    samples = 2 * src16.width * src16.height
+    # The BP guard has no work after a veto. Algo 8 still suppresses fringes.
+    for opts in ({}, {'fringebp': 1}, {'algo': 8}):
+        skipped = CORE.lgcr.Recon(src16, **opts).get_frame(0)
+        assert skipped.props['_LGCR_bp_confidence'] == 0
+        assert skipped.props['_LGCR_bp_packed_output'] == 0
+        assert skipped.props['_LGCR_output_conversion_pixels'] == samples
+        disabled = CORE.lgcr.Recon(src16, bp=0, **opts).get_frame(0)
+        for p in (1, 2):
+            np.testing.assert_array_equal(skipped[p], disabled[p])
+    # Force an active pass on the same input. Only the timer moves into BP.
+    for algo in (7, 8):
+        packed = CORE.lgcr.Recon(src16, algo=algo, bpkernel='area', bp=1).get_frame(0)
+        assert packed.props['_LGCR_bp_packed_output'] == 1
+        assert packed.props['_LGCR_output_conversion_pixels'] == samples
+        assert packed.props['_LGCR_output_conversion_us'] == 0
+        assert (packed.props['_LGCR_cpu_fringe_detect_us'] > 0) == (algo == 8)
 
 
 def test_fringe():
@@ -282,6 +305,18 @@ def test_fringe():
     guarded = render(fringebp=True)
     assert np.max(np.abs(guarded - v7)) > .0001
     assert np.all(np.abs(guarded.sum(0)) <= np.abs(v7.sum(0)) + 1e-7)
+
+    # Keep BP active on this small crop. Compare both direct P16 writes and
+    # deferred fringe edits against the float pipeline on the same input codes.
+    tip16 = tip.resize.Point(format=vs.YUV420P16, dither_type="none")
+    y16, u16, v16 = [np.asarray(p, dtype=np.float64) / 65535. for p in tip16.get_frame(0)]
+    tipf = make_420_clip(y16, u16 - .5, v16 - .5, "left")
+    for options in ({}, {"algo": 8}, {"fringebp": True}, {"bm": True}):
+        got = run(tip16, bpframe=False, **options)
+        ref = run(tipf, bpframe=False, **options)
+        expected = np.clip(ref * 65535. + 32767.5 + .5, 0, 65535).astype(np.uint16)
+        np.testing.assert_allclose(got, expected, atol=1, rtol=0)
+
     for level in (np.abs(q), np.zeros_like(q)):
         painted = make_420_clip(y, level + .003, level - .003, "left")
         np.testing.assert_array_equal(run(painted), run(painted, fringe=True))

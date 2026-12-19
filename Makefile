@@ -51,9 +51,8 @@ PYTHON  ?= $(HOME)/vapoursynth/bin/python3
 BENCHMARK_ARGS ?=
 ASAN_FLAGS := -O1 -g -std=c++17 -fPIC -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer
 BUILD_CONFIG := .lgcr-build-config
-# Compare the legacy algorithms against the PR base, or the last pre-Algo 7
-# main snapshot for local, push and release builds.
-BASELINE_REF ?= $(or $(PR_BASE_SHA),2f1d63b6119f06a1a03e6c4ce711e629519dbce0)
+# Use the PR base or the last main snapshot before the CPU streaming changes.
+BASELINE_REF ?= $(or $(PR_BASE_SHA),564982452a838a290e934c4f4190a77d60ead116)
 
 all: $(TARGET)
 

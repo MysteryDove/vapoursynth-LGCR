@@ -51,6 +51,7 @@ for n in range(6):
     assert frame.props["_Range"] == n % 2
     assert all(key in frame.props for key in model_props)
     equal(recon(source, algo=7), explicit, n)
+    equal(recon(source, algo=8), recon(source, algo=7, fringe=True, fringebp=True), n)
 
 # The string backend replaces the numeric selector, including its BP-only mode.
 for options, message in [

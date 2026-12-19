@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <map>
 #include <mutex>
@@ -619,6 +620,14 @@ GuideMaps buildGuideMaps(const Plane &structY, const Plane &lcY, int cw, int ch,
                          FrameScratchAllocator *scratch = nullptr, bool area = false,
                          bool deferTensor = false, bool reuseDetail = false);
 
+#if LGCR_SIMD
+// Populate a pre-sized luma plane and its sparse guides for vertically
+// centered 4:2:0. The source stride is in bytes.
+GuideMaps buildP16GuideMaps(Plane &y, const uint8_t *src, ptrdiff_t stride, double shiftX,
+                            double trustSigma, FrameScratchAllocator *scratch,
+                            PipelineMetrics *metrics = nullptr);
+#endif
+
 // Three cached gradient rows and their vertical products. For same-size
 // detail transfer, prepare a short tensor band including bilinear lookahead.
 struct TensorRows {
@@ -658,6 +667,12 @@ std::array<Plane, 2> buildYcFilteredMaps(
     const LGCRData *owner, const Plane &Y, int cw, int ch, double rw, double rh,
     double shiftX, double shiftY, PipelineMetrics *metrics = nullptr,
     FrameScratchAllocator *scratch = nullptr);
+
+// Optional consumer sees the completed prefix [0, end) of both guide planes.
+using GuideRowsReady = std::function<void(const std::array<Plane, 2> &, int end)>;
+std::array<Plane, 2> buildYcFiltered420Pair(
+    const LGCRData *owner, const Plane &Y, int cw, int ch, double shiftX, double shiftY,
+    PipelineMetrics *metrics, FrameScratchAllocator *scratch, const GuideRowsReady &ready = {});
 
 // Sparse trust mask: 1 where the output pixel's support window may touch a
 // luma structure worth guiding by (tensor energy over threshold), dilated by
@@ -871,8 +886,32 @@ struct SparseWorkset {
     bool chromaDenseFallback() const {
         return activeChromaPixels * 2 >= size_t(chromaWidth) * chromaHeight;
     }
+
+    // Reconstruction and the final Nyquist pass must cover the same
+    // tangent, bilinear and filter halo. Include the masked SIMD tail
+    // and align to pairs of vectors to preserve the sampling phase.
+    SparseSpan detailExtent(int first, int end, int lanes) const {
+        constexpr int pad = 6;
+        const int align = 2 * lanes;
+        int left = outputWidth, right = 0;
+        for (int y = std::max(0, first - pad); y < std::min(outputHeight, end + pad); ++y) {
+            const size_t begin = outputRowOffsets[y], limit = outputRowOffsets[y + 1];
+            if (begin == limit) continue;
+            // Spans are sorted, so only the outermost endpoints matter.
+            left = std::min(left, outputSpans[begin].begin);
+            right = std::max(right, outputSpans[limit - 1].end);
+        }
+        // Empty bands still need to advance the row pipeline.
+        if (!right) return {0, std::min(outputWidth, align)};
+        return {std::max(0, left - pad) / align * align,
+                std::min(outputWidth, (right + pad + lanes + align - 1) / align * align)};
+    }
 };
 
+// Equal-size detail transfer consumes spans directly and leaves mask empty.
+SparseWorkset buildTrustWorkset(std::vector<uint8_t> seed, int width, int height,
+                                int dilateRadius, const ChromaAxis &ax, const ChromaAxis &ay,
+                                int chromaWidth, int chromaHeight, PipelineMetrics *metrics = nullptr);
 SparseWorkset buildSparseWorkset(std::vector<uint8_t> mask, int maskWidth,
                                  int maskHeight, int outputWidth, int outputHeight,
                                  const ChromaAxis &ax, const ChromaAxis &ay,
@@ -984,8 +1023,24 @@ BPEstimate estimateDegradation(const LGCRData &d, const Plane &y, const Plane &u
 WeightTable bpWeights(int n, double shift, BPKernel kernel);
 WeightTable bpTranspose(const WeightTable &forward);
 
+// Only detected samples need their pre-BP chroma preserved.
+struct FringeSample {
+    int x, y;
+    float before, weight;
+};
+using FringeMask = std::vector<FringeSample>;
+
+// Optional final P16 destination. The float planes stay uncorrected when
+// BP writes directly to these chroma planes. Strides are in bytes.
+struct BPOutput16 {
+    uint8_t *plane[2];
+    ptrdiff_t stride[2];
+    const FringeMask *fringe = nullptr;
+};
+
 void backProject(const BPEstimate &model, const Plane &activity, Plane &outU, Plane &outV, const Plane &u, const Plane &v,
-                 const LGCRData &d, FrameScratchAllocator *scratch, PipelineMetrics *metrics = nullptr);
+                 const LGCRData &d, FrameScratchAllocator *scratch, PipelineMetrics *metrics = nullptr,
+                 const BPOutput16 *packed = nullptr);
 
 // ---------------------------------------------------------------------------
 // algo=6: constrained detail transfer (maps + application)
