@@ -1,0 +1,124 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "spatial.glsl"
+#include "spatial_tensor.glsl"
+
+layout(local_size_x = 32, local_size_y = 8) in;
+
+float coefficient(int plane, int p, vec2 f) {
+    int i = plane * planeSize() + p;
+    int dx = int(pc.w > 1), dy = pc.h > 1 ? pc.w : 0;
+    return bilinear(pc.d.v[i], pc.d.v[i + dx], pc.d.v[i + dy], pc.d.v[i + dy + dx], f);
+}
+
+float detail(ivec2 p) {
+    return readClamped(37 * planeSize(), p, highSize());
+}
+
+float alongTangent(vec2 p) {
+    ivec2 a = ivec2(floor(clamp(p, -1073741824.0, 1073741824.0)));
+    return bilinear(detail(a), detail(a + ivec2(1, 0)), detail(a + ivec2(0, 1)), detail(a + 1),
+                    p - vec2(a));
+}
+
+float agreement(ivec2 p) {
+    ivec2 size = highSize();
+    int offset = 13 * planeSize();
+    vec2 sum = vec2(0);
+    float lengths = 0;
+    // Reconstruct only when the local luma gradients point the same way.
+    // Check this after the fit threshold to avoid scanning textured areas.
+    for (int j = -4; j <= 4; ++j) {
+        for (int i = -4; i <= 4; ++i) {
+            ivec2 c = clamp(p + ivec2(i, j), ivec2(0), size - 1);
+            float x = readClamped(offset, c + ivec2(1, 0), size) - readClamped(offset, c - ivec2(1, 0), size);
+            float y = readClamped(offset, c + ivec2(0, 1), size) - readClamped(offset, c - ivec2(0, 1), size);
+            x *= c.x == 0 || c.x == size.x - 1 ? 1.0 : 0.5;
+            y *= c.y == 0 || c.y == size.y - 1 ? 1.0 : 0.5;
+            sum += vec2(x, y);
+            lengths += sqrt(fma(x, x, y * y));
+        }
+    }
+    return clamp((sqrt(fma(sum.x, sum.x, sum.y * sum.y)) / (lengths + 81e-6) - 0.75) / 0.20, 0, 1);
+}
+
+float channelLimit(float value, float delta, float lo, float hi) {
+    if (delta == 0) return 1;
+    return max(0, (delta > 0 ? hi - value : value - lo) + pc.margin) / (abs(delta) + 1e-8);
+}
+
+void main() {
+    // BM needs the entire first correction as immutable input. In its
+    // absence both passes share one set of interpolated bounds.
+    bool inject = passMode() != 2;
+    bool refine = passMode() != 1;
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    vec3 m = vec3(0);
+    if (inject && !activeTile(32, 8, 0)) return;
+    if (inject) m = tensorMoments();
+    if (any(greaterThanEqual(g, highSize()))) return;
+    bool applyFit = (pc.flags & SPARSE) == 0u || selected(g);
+    if (inject && !applyFit) return;
+    int n = planeSize();
+    int ax = g.x, ay = 2 * pc.w + g.y;
+    int p = pc.up.v[ay].i * pc.w + pc.up.v[ax].i;
+    vec2 f = vec2(pc.up.v[ax].fraction, pc.up.v[ay].fraction);
+    int i = pixelIndex(g, 2 * pc.w);
+    vec2 base = vec2(pc.d.v[i], pc.d.v[4 * n + i]);
+    if (!inject) {
+        // BM applies even outside the sparse mask. Convert Q28 deltas
+        // relative to their Q26 total weight, then apply the 0.65 mix.
+        uint weight = U32(pc.d).v[36 * n + i];
+        if (weight != 0u) {
+            vec2 delta = vec2(int(U32(pc.d).v[17 * n + i]), int(U32(pc.d).v[21 * n + i]));
+            base = fma(vec2((0.65 * 0.25) / float(weight)), delta, base);
+        }
+        if (!applyFit) {
+            pc.d.v[i] = base.x;
+            pc.d.v[4 * n + i] = base.y;
+            return;
+        }
+    }
+    vec2 lo = vec2(coefficient(26, p, f), coefficient(28, p, f));
+    vec2 hi = vec2(coefficient(27, p, f), coefficient(29, p, f));
+
+    if (inject) {
+        precise float xx = m.x * (1.0 / 9.0);
+        precise float energy = fma(m.y, 1.0 / 9.0, xx);
+        vec3 normal = direction(fma(-m.y, 1.0 / 9.0, xx), 2 * (m.z * (1.0 / 9.0)), energy);
+        vec2 d = vec2(-normal.y, normal.x) * fma(pc.stretch, normal.z, 1.0);
+        float center = detail(g);
+        float smoothValue = fma(0.25, alongTangent(vec2(g) - d),
+                                fma(0.25, alongTangent(vec2(g) + d), 0.5 * center));
+        float value = fma(smoothValue - center, normal.z, center);
+        float gain = fma(-pc.q, 1 - coefficient(25, p, f), 1.0) * pc.strength;
+        if (pc.ms > 0) gain *= fma(-pc.ms, 1 - coefficient(36, p, f), 1.0);
+        float cap = 0.5 * coefficient(30, p, f);
+        vec2 slope = vec2(coefficient(23, p, f), coefficient(24, p, f));
+        vec2 uv = base + clamp(gain * slope * value, -cap, cap);
+        if (pc.margin >= 0) uv = clamp(uv, min(base, lo - pc.margin), max(base, hi + pc.margin));
+        base = uv;
+    }
+    float confidence = refine ? coefficient(31, p, f) : 0;
+    if (confidence > 0) {
+        float weight = agreement(g);
+        if (weight > 0) {
+            vec2 slope = vec2(coefficient(32, p, f), coefficient(33, p, f));
+            vec2 intercept = vec2(coefficient(34, p, f), coefficient(35, p, f));
+            vec2 residual = fma(vec2(pc.d.v[13 * n + i]), slope, intercept) - confidence * base;
+            vec2 delta = (pc.strength / 0.8) * clamp(residual, -0.15, 0.15);
+            float power = fma(delta.x, delta.x, delta.y * delta.y);
+            weight = min(weight, 0.08 / (sqrt(power) + 1e-8));
+            if (pc.margin >= 0) {
+                weight = min(weight, channelLimit(base.x, delta.x, lo.x, hi.x));
+                weight = min(weight, channelLimit(base.y, delta.y, lo.y, hi.y));
+            }
+            // Four HR pixels share a non-negative activity measure for BP.
+            int slot = 10 * n + pixelIndex(g / 2, pc.w);
+            atomicMax(U32(pc.d).v[slot], floatBitsToUint(weight * weight * power));
+            base = fma(vec2(weight), delta, base);
+        }
+    }
+    pc.d.v[i] = base.x;
+    pc.d.v[4 * n + i] = base.y;
+}

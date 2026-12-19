@@ -26,10 +26,12 @@ ROOT = Path(__file__).resolve().parents[1]
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
 RESULTS = HERE / "results"
+# Classic exposes presets on PresetFormat instead of the module itself.
+PRESETS = vs.PresetVideoFormat if hasattr(vs, "PresetVideoFormat") else vs.PresetFormat
 CORE = vs.core
 CORE.num_threads = 8
-F420 = CORE.query_video_format(vs.YUV, vs.FLOAT, 32, 1, 1)
-F444 = CORE.query_video_format(vs.YUV, vs.FLOAT, 32, 0, 0)
+F420 = CORE.query_video_format(vs.ColorFamily.YUV, vs.SampleType.FLOAT, 32, 1, 1)
+F444 = CORE.query_video_format(vs.ColorFamily.YUV, vs.SampleType.FLOAT, 32, 0, 0)
 
 
 def load_config() -> dict:

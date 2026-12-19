@@ -1,0 +1,38 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "spatial.glsl"
+
+layout(local_size_x = 32, local_size_y = 8) in;
+shared uint columns[8 * 34];
+
+void main() {
+    int pitch = wordPitch();
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    int lane = int(gl_LocalInvocationID.x);
+    int row = int(gl_LocalInvocationID.y) * 34;
+    for (int i = lane; i < 34; i += 32) {
+        int x = int(gl_WorkGroupID.x) * 32 + i - 1;
+        uint v = 0u;
+        if (x >= 0 && x < pitch) {
+            int first = max(p.y - 14, 0), last = min(p.y + 14, 2 * pc.h - 1);
+            for (int y = first; y <= last; ++y)
+                v |= U32(pc.d).v[23 * planeSize() + y * pitch + x];
+        }
+        columns[row + i] = v;
+    }
+    barrier();
+    if (p.x >= pitch || p.y >= 2 * pc.h) return;
+
+    // A word of 32 bits expands by 1+2+4+7 pixels. Only the nearest
+    // occupied bit in each neighboring word can extend the union.
+    uint center = columns[row + lane + 1];
+    center |= (center >> 1) | (center << 1);
+    center |= (center >> 2) | (center << 2);
+    center |= (center >> 4) | (center << 4);
+    center |= (center >> 7) | (center << 7);
+    int left = findMSB(columns[row + lane]);
+    int right = findMSB(bitfieldReverse(columns[row + lane + 2]));
+    center |= (1u << max(0, left - 17)) - 1u;
+    center |= bitfieldReverse((1u << max(0, right - 17)) - 1u);
+    U32(pc.d).v[11 * planeSize() + pixelIndex(p, pitch)] = center;
+}

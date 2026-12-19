@@ -1,0 +1,34 @@
+option(
+    'simd',
+    type: 'combo',
+    choices: ['auto', 'scalar', 'avx2', 'neon'],
+    value: 'auto',
+)
+option(
+    'vsinclude',
+    type: 'string',
+    value: '',
+    description: 'Directory containing VapourSynth4.h',
+)
+option(
+    'cuda',
+    type: 'boolean',
+    value: false,
+    description: 'Build the CUDA reconstruction backend',
+)
+option(
+    'toolkit_root',
+    type: 'string',
+    value: '',
+    description: 'CUDA toolkit directory (defaults to CUDA_PATH or /usr/local/cuda on Linux)',
+)
+option(
+    'gpu_arch',
+    type: 'string',
+    value: 'native',
+    description: 'nvcc -arch value or a comma-separated list of sm_XX targets in ascending order',
+)
+option('plugin_version', type: 'string', value: '', description: 'Override the registered plugin version for release builds')
+option('tests', type: 'boolean', value: true)
+option('gpu_io', type: 'boolean', value: false, description: 'VS 4.3 GPU frames for Vulkan or CUDA')
+option('vulkan', type: 'boolean', value: false, description: 'Build the Vulkan compute backend')

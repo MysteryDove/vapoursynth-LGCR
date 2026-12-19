@@ -1,0 +1,74 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "model.glsl"
+#include "model_patch.glsl"
+
+layout(local_size_x = 128) in;
+shared float contrast[128];
+shared int position[128];
+shared float uvEnergy[2];
+
+void main() {
+    int cell = int(gl_WorkGroupID.x), t = int(gl_LocalInvocationIndex);
+    if (cell == 0 && t == 0) {
+        pc.stats.v[0] = 0.0;
+        pc.stats.v[1] = 0.0;
+        pc.stats.v[2] = 0.0;
+        model.samples = 0;
+        model.hits = 0;
+    }
+
+    int sx = max(3, (pc.w + 9) / 20), sy = max(3, (pc.h + 9) / 20);
+    int x0 = 3 + cell % 20 * sx, y0 = 3 + cell / 20 * sy;
+    if (x0 > pc.w - 8 || y0 > pc.h - 8) {
+        if (t == 0) model.cells[cell].energy = 0.0;
+        return;
+    }
+
+    // Inspect a four-pixel grid, resolving equal contrasts in raster order.
+    int nx = (sx + 3) / 4, ny = (sy + 3) / 4;
+    float best = 0.0;
+    int pos = 0;
+    for (int i = t; i < nx*ny; i += 128) {
+        int x = x0 + 4*(i % nx), y = y0 + 4*(i / nx);
+        if (x > pc.w - 8 || y > pc.h - 8) continue;
+        int p = (y + 2)*pc.w + x + 2;
+        vec2 dx = observedUV(p + 2) - observedUV(p - 2);
+        vec2 dy = observedUV(p + 2*pc.w) - observedUV(p - 2*pc.w);
+        vec2 c = fma(dx, dx, dy*dy);
+        if (c.x + c.y > best) {
+            best = c.x + c.y;
+            pos = i;
+        }
+    }
+    contrast[t] = best;
+    position[t] = pos;
+    for (int stepSize = 64; stepSize != 0; stepSize /= 2) {
+        barrier();
+        if (t < stepSize) {
+            int r = t + stepSize;
+            if (contrast[r] > contrast[t] ||
+                (contrast[r] == contrast[t] && position[r] < position[t])) {
+                contrast[t] = contrast[r];
+                position[t] = position[r];
+            }
+        }
+    }
+    barrier();
+
+    int x = x0 + 4*(position[0] % nx), y = y0 + 4*(position[0] / nx);
+    int i = t % 32;
+    float raw = 0.0, energy;
+    if (t < 64 && i < 25)
+        raw = pc.d.v[(8 + t/32)*pc.w*pc.h + (y + i/5)*pc.w + x + i%5];
+    float value = detrend(raw, 2, energy);
+    if (t < 64 && i == 0) uvEnergy[t/32] = energy;
+    if (t < 25) model.cells[cell].u[i] = value;
+    if (t >= 32 && t < 57) model.cells[cell].v[i] = value;
+    barrier();
+    if (t == 0) {
+        model.cells[cell].x = x;
+        model.cells[cell].y = y;
+        model.cells[cell].energy = uvEnergy[0] + uvEnergy[1];
+    }
+}

@@ -1,0 +1,181 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "spatial.glsl"
+
+// One group owns up to four 8x8 patches. Each lane is a full column
+// within its patch, so vertical Haar levels stay entirely in registers.
+layout(local_size_x = 32) in;
+const float scale = 0.7071067811865475;
+shared float costs[25];
+shared int matches[4], eligible, retained;
+shared vec4 exchangeTile[32];
+
+bool singleWave() { return gl_SubgroupSize == 32u && gl_NumSubgroups == 1u; }
+
+vec4 other(vec4 value, int lane, int gap) {
+    if (singleWave()) return subgroupShuffleXor(value, gap);
+    exchangeTile[lane] = value;
+    barrier();
+    vec4 result = exchangeTile[lane ^ gap];
+    barrier();
+    return result;
+}
+
+vec4 exchange(vec4 value, int lane, int gap) {
+    vec4 b = other(value, lane, gap);
+    int position = gap < 8 ? lane % 8 : lane / 8;
+    int stride = gap < 8 ? gap : gap / 8;
+    if (position % stride != 0) return value;
+    precise vec4 result = ((lane & gap) != 0 ? b - value : value + b) * scale;
+    return result;
+}
+
+void haar(inout float a, inout float b) {
+    precise float sum = (a + b) * scale;
+    precise float difference = (a - b) * scale;
+    a = sum;
+    b = difference;
+}
+
+void rows(inout vec4 v, bool inverse) {
+    if (inverse) haar(v.x, v.z);
+    haar(v.x, v.y);
+    haar(v.z, v.w);
+    if (!inverse) haar(v.x, v.z);
+}
+
+vec4 horizontally(vec4 v, int lane, bool inverse) {
+    v = exchange(v, lane, inverse ? 4 : 1);
+    v = exchange(v, lane, 2);
+    return exchange(v, lane, inverse ? 1 : 4);
+}
+
+vec4 thresholdGroup(vec4 v, int lane, int count, float threshold, bool first, inout int kept) {
+    v = exchange(v, lane, 8);
+    if (count == 4) v = exchange(v, lane, 16);
+    bvec4 accepted = greaterThanEqual(abs(v), vec4(threshold));
+    if (first && lane == 0) accepted.x = true;
+    if (lane / 8 < count) {
+        ivec4 ones = ivec4(accepted);
+        kept += ones.x + ones.y + ones.z + ones.w;
+    }
+    v = mix(vec4(0), v, accepted);
+    if (count == 4) v = exchange(v, lane, 16);
+    return exchange(v, lane, 8);
+}
+
+vec4 correction(vec4 v, vec4 raw, int lane, int count) {
+    vec4 neighbor = other(raw, lane, 8);
+    vec4 lo = min(raw, neighbor), hi = max(raw, neighbor);
+    if (count == 4) {
+        lo = min(lo, other(lo, lane, 16));
+        hi = max(hi, other(hi, lane, 16));
+    }
+    return clamp(clamp(v, lo, hi) - raw, -0.25, 0.25);
+}
+
+struct Column { vec4 top, bottom; };
+
+vec4 readFour(int p, int w) {
+    return vec4(pc.d.v[p], pc.d.v[p + w], pc.d.v[p + 2 * w], pc.d.v[p + 3 * w]);
+}
+
+Column filterColumn(int p, int lane, int count, float threshold, inout int kept) {
+    int w = 2 * pc.w;
+    vec4 top = readFour(p, w), bottom = readFour(p + 4 * w, w);
+    vec4 a = horizontally(top, lane, false);
+    vec4 b = horizontally(bottom, lane, false);
+    rows(a, false);
+    rows(b, false);
+    haar(a.x, b.x);
+    a = thresholdGroup(a, lane, count, threshold, true, kept);
+    b = thresholdGroup(b, lane, count, threshold, false, kept);
+    haar(a.x, b.x);
+    rows(a, true);
+    rows(b, true);
+    a = horizontally(a, lane, true);
+    b = horizontally(b, lane, true);
+    a = correction(a, top, lane, count);
+    b = correction(b, bottom, lane, count);
+    return Column(a, b);
+}
+
+float distanceTo(int a, int b) {
+    int n = planeSize();
+    precise float cost = 0;
+    for (int y = 0; y < 8; y += 2) {
+        for (int x = 0; x < 8; x += 2) {
+            int i = y * (2 * pc.w) + x;
+            float l = pc.d.v[13 * n + a + i] - pc.d.v[13 * n + b + i];
+            float u = pc.d.v[a + i] - pc.d.v[b + i];
+            float v = pc.d.v[4 * n + a + i] - pc.d.v[4 * n + b + i];
+            cost += fma(l, l, 0.25 * fma(u, u, v * v));
+        }
+    }
+    return cost * (1.0 / 16.0);
+}
+
+// Up to 4x4 neighboring anchors each select at most four matches. With
+// two retained DC terms the weight is at most 1/3. Corrections are capped
+// at 1/4, so signed Q26 weights and Q28 weighted deltas fit in uint slots.
+void accumulate(int p, int n, float weight, float u, float v) {
+    float amount = 268435456.0 * weight;
+    atomicAdd(U32(pc.d).v[17 * n + p], uint(int(roundEven(amount * u))));
+    atomicAdd(U32(pc.d).v[21 * n + p], uint(int(roundEven(amount * v))));
+    atomicAdd(U32(pc.d).v[36 * n + p], uint(roundEven(67108864.0 * weight)));
+}
+
+void main() {
+    int lane = singleWave() ? int(gl_SubgroupInvocationID) : int(gl_LocalInvocationIndex);
+    if (lane == 0) {
+        eligible = 0;
+        retained = 0;
+    }
+    ivec2 last = highSize() - 8;
+    ivec2 anchor = min(ivec2(gl_WorkGroupID.xy) * 8, last);
+    ivec2 q = ivec2(lane % 5, lane / 5);
+    ivec2 raw = anchor + q * 4 - 8;
+    ivec2 pos = clamp(raw, ivec2(0), last);
+    ivec2 prev = clamp(raw - 4, ivec2(0), last);
+    int w = 2 * pc.w;
+    int offset = pixelIndex(pos, w);
+    float limit = max(4e-5, 4 * pc.bmSigma * pc.bmSigma);
+    float cost = uintBitsToFloat(0x7f800000u);
+    if (lane < 25) {
+        if ((q.x == 0 || pos.x != prev.x) && (q.y == 0 || pos.y != prev.y))
+            cost = distanceTo(pixelIndex(anchor, w), offset);
+        costs[lane] = cost;
+    }
+    barrier();
+
+    // Rank the candidates in scan order. Equal costs include flat patches
+    // and must select the same neighbors on every subgroup width.
+    if (lane < 25 && cost <= limit && !isinf(cost)) {
+        int rank = 0;
+        for (int k = 0; k < 25; ++k)
+            rank += int(costs[k] < cost || (costs[k] == cost && k < lane));
+        if (rank < 4) {
+            matches[rank] = offset;
+            atomicMax(eligible, rank + 1);
+        }
+    }
+    barrier();
+    if (eligible < 2) return;
+    int count = eligible == 4 ? 4 : 2;
+    int start = matches[min(lane / 8, count - 1)] + lane % 8;
+    float threshold = 2.7 * clamp(0.6 * pc.bmSigma, 0.002, 0.012);
+    int n = planeSize();
+    int kept = 0;
+    Column u = filterColumn(start, lane, count, threshold, kept);
+    Column v = filterColumn(start + 4 * n, lane, count, threshold, kept);
+    atomicAdd(retained, kept);
+    barrier();
+    if (lane / 8 >= count) return;
+    float wx = (1.0 / float(1 + retained)) * (0.25 * min(lane % 8 + 1, 8 - lane % 8));
+    for (int row = 0; row < 4; ++row) {
+        float wy = 0.25 * float(row + 1);
+        accumulate(start + row * w, n, wx * wy, u.top[row], v.top[row]);
+        accumulate(start + (7 - row) * w, n, wx * wy, u.bottom[3 - row], v.bottom[3 - row]);
+    }
+}

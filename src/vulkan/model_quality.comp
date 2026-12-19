@@ -1,0 +1,66 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "model.glsl"
+
+layout(local_size_x = 16, local_size_y = 8) in;
+shared ivec4 counts[128];
+shared dvec2 roughness[128];
+
+// Count significant AC coefficients on the coding grid and half a block
+// away. Their ratio distinguishes quantization from a smooth source.
+vec3 rowAC(int p) {
+    float x = pc.d.v[p], y = pc.d.v[p+1], z = pc.d.v[p+2], w = pc.d.v[p+3];
+    float a = x - w, b = y - z;
+    return vec3(2*a + b, (x-y) + (w-z), a - 2*b);
+}
+
+ivec2 significant(vec3 a) {
+    ivec3 strong = ivec3(greaterThan(abs(a), vec3(22.5/255)));
+    ivec3 weak = ivec3(greaterThan(abs(a), vec3(5.5/255)));
+    return ivec2(strong.x + strong.y + strong.z, weak.x + weak.y + weak.z);
+}
+
+ivec2 countAC(int p) {
+    vec3 x = rowAC(p), y = rowAC(p + pc.w);
+    vec3 z = rowAC(p + 2*pc.w), w = rowAC(p + 3*pc.w);
+    vec3 a = x - w, b = y - z;
+    return significant(vec3(0, 2*a.yz + b.yz)) +
+           significant((x-y) + (w-z)) + significant(a - 2*b);
+}
+
+void main() {
+    // Grid extents stay below 96 samples per axis for all frame sizes.
+    int dx = max(1, pc.w / 192), dy = max(1, pc.h / 192);
+    int r = int(gl_GlobalInvocationID.y), y = 4 * r * dy;
+    int x = 4 * (int(gl_GlobalInvocationID.x)*dx + r % dx);
+    int t = int(gl_LocalInvocationIndex);
+    ivec4 ac = ivec4(0);
+    dvec2 q = dvec2(0);
+    if (x + 5 < pc.w && y + 5 < pc.h) {
+        int p = (8 + int(gl_WorkGroupID.z))*pc.w*pc.h + y*pc.w + x;
+        ac = ivec4(countAC(p), countAC(p + 2*(pc.w+1)));
+        for (int j = 1; j <= 4; ++j) {
+            for (int i = 1; i <= 4; ++i) {
+                int s = p + j*pc.w + i;
+                float mid = pc.d.v[s];
+                float a = mid - pc.d.v[s-1], b = mid - pc.d.v[s-pc.w];
+                float lap = a + b + (mid - pc.d.v[s+1]) + (mid - pc.d.v[s+pc.w]);
+                q += vec2(lap*lap, a*a + b*b);
+            }
+        }
+    }
+    counts[t] = ac;
+    roughness[t] = q;
+    for (int size = 64; size != 0; size /= 2) {
+        barrier();
+        if (t < size) {
+            counts[t] += counts[t+size];
+            roughness[t] += roughness[t+size];
+        }
+    }
+    if (t == 0) {
+        int group = int(gl_WorkGroupID.x + 6*(gl_WorkGroupID.y + 12*gl_WorkGroupID.z));
+        model.counts[group] = counts[0];
+        model.roughness[group] = roughness[0];
+    }
+}

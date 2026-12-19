@@ -1,0 +1,34 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "spatial.glsl"
+
+layout(local_size_x = 32, local_size_y = 8) in;
+shared float horizontal[34 * 32];
+
+float binomial(float a, float b, float c) {
+    return fma(0.25, c, fma(0.5, b, 0.25 * a));
+}
+
+void main() {
+    if (!needsDetailTile()) return;
+    int x = int(gl_GlobalInvocationID.x);
+    int lane = int(gl_LocalInvocationID.x);
+    int localY = int(gl_LocalInvocationID.y);
+    int y0 = int(gl_WorkGroupID.y) * 32;
+    ivec2 size = highSize();
+    int n = planeSize();
+    if (x < size.x) {
+        for (int r = localY; r < 34; r += 8) {
+            int p = 23 * n + clamp(y0 + r - 1, 0, size.y - 1) * size.x;
+            horizontal[r * 32 + lane] = binomial(pc.d.v[p + max(x - 1, 0)], pc.d.v[p + x],
+                                                pc.d.v[p + min(size.x - 1, x + 1)]);
+        }
+    }
+    barrier();
+    if (x >= size.x) return;
+    for (int r = localY; r < 32 && y0 + r < size.y; r += 8) {
+        int i = r * 32 + lane;
+        pc.d.v[37 * n + (y0 + r) * size.x + x] =
+            binomial(horizontal[i], horizontal[i + 32], horizontal[i + 64]);
+    }
+}

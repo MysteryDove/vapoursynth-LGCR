@@ -15,6 +15,7 @@ import queue
 import subprocess
 import sys
 import time
+from concurrent.futures import Future
 from dataclasses import dataclass
 
 import numpy as np
@@ -45,6 +46,7 @@ STAGES = (
 
 CPU_SLOTS = (
     "guide_sobel", "guide_tensor", "guide_lcMap",
+    "affine_candidate_pair", "affine_minmax_pair",
     "affine_candidate_box", "affine_candidate_bilinear",
     "affine_candidate_bicubic", "affine_minmax_u", "affine_minmax_v",
     "affine_window_moments", "affine_finalize_median",
@@ -53,7 +55,9 @@ CPU_SLOTS = (
     "trust_seed", "trust_dilate", "mutual_gradients", "mutual_gate",
     "plain_horizontal", "plain_vertical", "lgf_moments", "lgf_finalize",
     "affine_rolling", "affine_consume", "detail_reconstruct",
-    "detail_nyquist", "detail_transfer",
+    "v4_soft", "v4_fit", "v4_direction", "v4_apply", "v4_estimate", "workset",
+    "detail_nyquist", "detail_transfer", "bp_forward", "bp_attenuate", "bp_update",
+    "sharpen_y", "sharpen_uv", "motion_search", "temporal_fusion",
 )
 
 KERNELS = (
@@ -90,14 +94,19 @@ class Case:
                 f"{self.algo}/sparse={int(self.sparse)}/{suffix}")
 
     def kwargs(self):
-        if self.operation == "Downsample":
+        if self.operation != "Recon":
             return dict(self.options)
+        if self.algo == "default":
+            return {}
         result = dict(next(values for name, values in KERNELS if name == self.kernel))
         result.setdefault("kernel", self.kernel)
         result["strength"] = 0.0 if self.algo == "plain" else 0.8
         result["sparse"] = int(self.sparse)
         if self.algo != "plain":
             result["algo"] = int(self.algo)
+        if self.algo == "7":
+            # Keep legacy ablations reproducible independently of Recon defaults.
+            result.update(bp=0., bpkernel="area")
         result.update(self.options)
         return result
 
@@ -128,43 +137,68 @@ def reset_peak_rss():
         pass
 
 
-def make_source(core, case, length, static_cache=False):
+def make_source(core, case, length, static_cache=False, image=None, gpu_io=False, bits=32):
     width, height = case.width, case.height
-    fmt444 = core.query_video_format(vs.YUV, vs.FLOAT, 32, 0, 0)
+    fmt444 = core.query_video_format(vs.ColorFamily.YUV, vs.SampleType.FLOAT, 32, 0, 0)
+    sample_type = vs.SampleType.FLOAT if bits == 32 else vs.SampleType.INTEGER
     fmt = core.query_video_format(
-        vs.YUV, vs.FLOAT, 32, case.subsampling_w, case.subsampling_h)
+        vs.ColorFamily.YUV, sample_type, bits, case.subsampling_w, case.subsampling_h)
     blank = core.std.BlankClip(
         width=width, height=height, format=fmt444, length=length)
-    yy, xx = np.mgrid[0:height, 0:width]
-    edge = (xx > width // 2).astype(np.float32)
-    diagonal = (xx * height > yy * width).astype(np.float32)
-    texture = (0.01 * np.sin(xx * 0.071) * np.cos(yy * 0.053)).astype(np.float32)
-    planes = (
-        (0.2 + 0.25 * edge + 0.03 * diagonal + texture).astype(np.float32),
-        (-0.25 + 0.55 * edge + 0.5 * texture).astype(np.float32),
-        (0.30 - 0.60 * edge - 0.5 * texture).astype(np.float32),
-    )
+    if image:
+        from PIL import Image
+        with Image.open(image) as im:
+            rgb = im.convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
+            r, g, b = np.moveaxis(np.asarray(rgb, dtype=np.float32) / 255, -1, 0)
+        y = .2126*r + .7152*g + .0722*b
+        planes = (y, (b-y)/1.8556, (r-y)/1.5748)
+    else:
+        yy, xx = np.mgrid[0:height, 0:width]
+        edge = (xx > width // 2).astype(np.float32)
+        diagonal = (xx * height > yy * width).astype(np.float32)
+        texture = (0.01 * np.sin(xx * 0.071) * np.cos(yy * 0.053)).astype(np.float32)
+        planes = (
+            (0.2 + 0.25 * edge + 0.03 * diagonal + texture).astype(np.float32),
+            (-0.25 + 0.55 * edge + 0.5 * texture).astype(np.float32),
+            (0.30 - 0.60 * edge - 0.5 * texture).astype(np.float32),
+        )
+
+    primed = False
 
     def fill(n, f):
+        if primed and length > 1:
+            raise RuntimeError("cached source was evicted during benchmark")
         result = f.copy()
         # A tiny deterministic frame term keeps every request distinct while
         # remaining far below the edge amplitudes used by the workload.
         delta = np.float32((n % 17) * 1e-7)
         for plane in range(3):
-            np.copyto(np.asarray(result[plane]), planes[plane] + delta)
+            values = planes[plane]
+            if static_cache and length > 1:
+                # Exercise alternating chroma phases in the temporal filter
+                # without introducing a large jump at the loop boundary.
+                motion = (0, min(n, length - n)) if case.operation == "TRecon" else (2 * n, 6 * n)
+                values = np.roll(values, motion, axis=(0, 1))
+            np.copyto(np.asarray(result[plane]), values + delta)
         return result
 
     source = blank.std.ModifyFrame(blank, fill)
-    if case.subsampling_w or case.subsampling_h:
+    if case.subsampling_w or case.subsampling_h or bits != 32:
         source = source.resize.Bilinear(format=fmt)
+    if gpu_io:
+        source = source.std.GPUUpload()
     if static_cache:
         # Cache after format conversion so the throughput graph contains only
         # Recon and a cheap frame-number remap. Distinct downstream frame
         # numbers still prevent Recon's own cache from satisfying requests.
-        # VapourSynth inserts its own cache for graph nodes; prefetch the sole
-        # source frame before Loop begins remapping downstream frame numbers.
-        source.get_frame(0)
+        if length > 1:
+            source.std.SetVideoCache(mode=1, fixedsize=1, maxsize=length)
+        for index in range(length):
+            source.get_frame(index)
+        primed = True
         source = source.std.Loop()
+    if gpu_io and not source.gpu_resident:
+        raise RuntimeError("source left GPU memory before Recon")
     return source
 
 
@@ -183,9 +217,9 @@ def matrix_for(args):
         width, height = sizes[0]
         for kernel, _ in KERNELS:
             cases.append(Case(width, height, 1, 1, "420", kernel, "plain", False))
-        for algo in ("2", "4", "6"):
+        for algo in ("2", "4", "6", "7"):
             cases.append(Case(width, height, 1, 1, "420", "lanczos3", algo, True))
-        for quality in (0, 1, 2):
+        for quality in (0, 1, 2, 3):
             cases.append(Case(
                 width, height, 0, 0, "444", "spline36", f"q{quality}", False,
                 (("quality", quality), ("kernel", "spline36")), "Downsample"))
@@ -196,7 +230,7 @@ def matrix_for(args):
         for sw, sh, label in SUBSAMPLING:
             for kernel, _ in KERNELS:
                 cases.append(Case(width, height, sw, sh, label, kernel, "plain", False))
-                for algo in ("2", "4", "6"):
+                for algo in ("2", "4", "6", "7"):
                     for sparse in (False, True):
                         cases.append(Case(width, height, sw, sh, label, kernel, algo, sparse))
 
@@ -213,7 +247,7 @@ def matrix_for(args):
             cases.append(Case(width, height, 1, 1, "420", "lanczos3", "6", True,
                               (("qgate", value),)))
         for kernel in ("spline36", "lanczos3", "binomial"):
-            for quality in (0, 1, 2):
+            for quality in (0, 1, 2, 3):
                 cases.append(Case(
                     width, height, 0, 0, "444", kernel, f"q{quality}", False,
                     (("quality", quality), ("kernel", kernel)), "Downsample"))
@@ -221,7 +255,7 @@ def matrix_for(args):
 
 
 def throughput_matrix_for(args):
-    """The CPU scaling matrix intentionally excludes BM and Downsample."""
+    """Keep the standard matrix small, with a separate Algo7/BM comparison."""
     if args.width or args.height:
         sizes = ((args.width or 1920, args.height or 1080),)
     elif args.preset == "full":
@@ -230,8 +264,70 @@ def throughput_matrix_for(args):
         sizes = ((1920, 1080),)
     else:
         sizes = ((640, 360),)
+    if args.preset == "filters":
+        taps = tuple((name, value) for name, value in
+                     (("trad", args.trad), ("tsearch", args.tsearch)) if value is not None)
+        sizes = sizes if args.width or args.height else ((1920, 1080),)
+        if args.backend != "cpu":
+            return [Case(w, h, 1, 1, "420", "spline36", str(a), True,
+                         (("algo", a), ("backend", args.backend)) + taps, "TRecon")
+                    for w, h in sizes for a in (7, 8)]
+        return [case for w, h in sizes for case in (
+            *(Case(w, h, sw, sh, ss, "default", "default", False, (), "Sharpen")
+              for sw, sh, ss in (SUBSAMPLING[0], SUBSAMPLING[2])),
+            *(Case(w, h, 1, 1, "420", "spline36" if a >= 7 else "lanczos3", str(a),
+                   a != 2, (("algo", a),) + taps, "TRecon") for a in (2, 6, 7, 8)),
+            *(Case(w, h, 0, 0, "444", "spline36", f"q{q}", False, (("quality", q),),
+                   "Downsample") for q in range(4)),
+        )]
+    if args.preset == "defaults":
+        return [case for w, h in sizes for case in (
+            *(Case(w,h,1,1,"420","lanczos3",str(a),True) for a in (2, 4, 6)),
+            Case(w,h,1,1,"420","spline16","7",True,(("bp",1.),("bpkernel","adaptive"))),
+            Case(w,h,1,1,"420","spline36","7",True,(("bp",1.),("bpkernel","adaptive"))),
+            Case(w,h,1,1,"420","default","default",True),
+        )]
+    if args.preset == "v4":
+        sizes = sizes if args.width or args.height else ((1920,1080),(3840,2160))
+        opts = (("bp",1.),("bpkernel",args.v4_model))
+        algo = "8" if args.fringe else "7"
+        if args.bm:
+            opts += (("bm", 1),)
+        if args.backend != "cpu":
+            opts += (("backend", args.backend),)
+        return [Case(w,h,1,1,"420","spline36",algo,not args.dense,opts) for w,h in sizes]
+    if args.preset == "upscale":
+        sizes = sizes if args.width or args.height else ((1920,1080),(3840,2160))
+        return [Case(w,h,1,1,"420",k,"7",True,(("bp",1.),("bpkernel","adaptive")))
+                for w,h in sizes for k in ("spline16","spline36","lanczos3","lanczos4")]
+    if args.preset == "gain":
+        sizes = sizes if args.width or args.height else ((1920,1080),(3840,2160))
+        return [Case(w,h,1,1,"420","lanczos4","7",True,(("bp",1.),("bpkernel",model)))
+                for w,h in sizes for model in ("auto","adaptive")]
+    if args.preset == "blind":
+        sizes = sizes if args.width or args.height else ((1920, 1080), (3840, 2160))
+        return [Case(w, h, 1, 1, "420", "lanczos4", "7", True, opts)
+                for w, h in sizes for opts in (
+                    (), (("bp", .5),), (("bp", .5), ("bpkernel", "auto")),
+                    (("bp", .5), ("bpkernel", "lanczos")),
+                    (("bp", .5), ("bpkernel", "triangle")))]
+    if args.preset == "adaptive":
+        sizes = sizes if args.width or args.height else ((1920, 1080), (3840, 2160))
+        return [Case(w, h, 1, 1, "420", "lanczos4", "7", True, options)
+                for w, h in sizes for options in (
+                    (("fallback", 0), ("bp", .25), ("abp", 0)),
+                    (), (("bp", .25), ("abp", 0)), (("bp", .25),))]
+    if args.preset == "algo7":
+        sizes = sizes if args.width or args.height else ((1920, 1080), (3840, 2160))
+        return [Case(width, height, 1, 1, "420", "lanczos4", algo, True, options)
+                for width, height in sizes
+                for algo, options in (
+                    ("6", ()), ("6", (("area", 1),)), ("7", ()),
+                    ("7", (("soft", 0),)), ("7", (("texture", 0),)),
+                    ("6", (("bp", .25),)), ("7", (("bp", .25),)),
+                    ("6", (("bm", 1),)), ("7", (("bm", 1),)))]
     return [Case(width, height, 1, 1, "420", "lanczos3", algo, True)
-            for width, height in sizes for algo in ("2", "4", "6")]
+            for width, height in sizes for algo in ("2", "4", "6", "7")]
 
 
 def frame_profile(frame):
@@ -319,15 +415,27 @@ def percentile(values, q):
     return float(np.percentile(values, q)) if values else None
 
 
-def run_async_window(node, start_frame, inflight, duration, collect_profiles):
+def request_frame_async(node, n):
+    # Classic A15 runs gc.collect() on every get_frame_async request. Submit
+    # through the same callback API so Python can keep the VS workers busy.
+    submit = getattr(node, "get_frame_async_raw", None)
+    if submit is None:
+        return node.get_frame_async(n)
+    future = Future()
+    future.set_running_or_notify_cancel()
+    submit(n, future)
+    return future
+
+
+def run_async_window(node, start_frame, inflight, duration, collect_profiles, drain_gpu=False):
     """Keep a fixed request window full and timestamp completion callbacks."""
     completions = queue.Queue()
     active = {}
     next_frame = start_frame
 
-    def submit(frame_number):
+    def submit(frame_number, source=node):
         submitted_ns = time.perf_counter_ns()
-        future = node.get_frame_async(frame_number)
+        future = request_frame_async(source, frame_number)
         active[future] = (frame_number, submitted_ns)
         future.add_done_callback(
             lambda done, stamp=submitted_ns: completions.put(
@@ -346,13 +454,24 @@ def run_async_window(node, start_frame, inflight, duration, collect_profiles):
         future, submitted_ns, completed_ns = item
         frame_number, _ = active.pop(future)
         frame = future.result()
-        if completed_ns <= deadline_ns:
+        if drain_gpu or completed_ns <= deadline_ns:
             sample = {
                 "frame": frame_number,
+                "cuda_bp": int(frame.props.get("_LGCR_bp_cuda",0)),
+                "cuda_pipeline": int(frame.props.get("_LGCR_cuda_pipeline",0)),
+                "cuda_temporal": int(frame.props.get("_LGCR_temporal_cuda", 0)),
+                "vulkan_pipeline": int(frame.props.get("_LGCR_vulkan_pipeline", 0)),
+                "vulkan_temporal": int(frame.props.get("_LGCR_temporal_vulkan", 0)),
+                "gpu_io": int(frame.props.get("_LGCR_gpu_io",0)),
+                "gpu_async": int(frame.props.get("_LGCR_gpu_async",0)),
                 "latency_ms": (completed_ns - submitted_ns) / 1e6,
             }
             if collect_profiles:
                 stages, _, _, cpu_profile = frame_profile(frame)
+                sample["spatial_misses"] = frame.props.get("_LGCR_spatial_misses")
+                if sample["vulkan_pipeline"]:
+                    stages.update({key[6:-3]: float(frame.props[key]) for key in frame.props
+                                   if key.startswith("_LGCR_vk_") and key.endswith("_us")})
                 sample["stage_us"] = stages
                 sample["cpu_profile_us"] = cpu_profile
                 sample["plugin_total_ms"] = float(
@@ -382,29 +501,49 @@ def run_async_window(node, start_frame, inflight, duration, collect_profiles):
 
     # VapourSynth futures are not reliably cancellable once scheduled. Drain
     # the tail so one case cannot leak work into the next case's measurement.
-    for future in list(active):
-        future.result()
+    # result() alone can return before the completion callback. Drain the
+    # queue itself so callback closures cannot keep the last frames alive
+    # through interpreter shutdown, particularly on Classic.
+    while active:
+        consume(completions.get(), False)
+    if drain_gpu:
+        # Resident callbacks can return as soon as work is submitted.
+        # Issue one new frame after all submissions, download it, and count
+        # both the frame and the time spent draining the compute queue.
+        submit(next_frame, node.std.GPUDownload())
+        next_frame += 1
+        consume(completions.get(), False)
+        deadline_ns = time.perf_counter_ns()
     elapsed_s = (deadline_ns - begin_ns) / 1e9
     return samples, next_frame, elapsed_s
 
 
 def run_throughput_case(node, case, args):
     next_frame = 0
+    drain_gpu = args.gpu_io and not args.gpu_roundtrip
     _, next_frame, _ = run_async_window(
-        node, next_frame, args.inflight, args.warmup, False)
+        node, next_frame, args.inflight, args.warmup, False, drain_gpu)
     reset_peak_rss()
     samples, _, elapsed_s = run_async_window(
-        node, next_frame, args.inflight, args.duration, not args.no_profile)
+        node, next_frame, args.inflight, args.duration, not args.no_profile, drain_gpu)
     if not samples:
         raise RuntimeError(f"no frames completed for {case.key}")
 
+    if args.backend != "cpu" and not all(s[f"{args.backend}_pipeline"] for s in samples):
+        raise RuntimeError(f"{args.backend} pipeline requested but fell back")
+    if args.gpu_io and not all(s["gpu_io"] for s in samples):
+        raise RuntimeError("GPU frame I/O did not run")
+    if (args.backend != "cpu" and case.operation == "TRecon" and args.trad != 0 and
+            not all(s[f"{args.backend}_temporal"] for s in samples)):
+        raise RuntimeError(f"{args.backend} temporal fusion did not run")
+    misses = [s["spatial_misses"] for s in samples if s.get("spatial_misses") is not None]
     latencies = [sample["latency_ms"] for sample in samples]
     stage_samples = {stage: [] for stage in STAGES}
     cpu_samples = {slot: [] for slot in CPU_SLOTS}
     plugin_total_samples = []
     for sample in samples:
         for stage, value in sample.get("stage_us", {}).items():
-            stage_samples[stage].append(value)
+            stage_samples.setdefault(stage, []).append(value)
         for slot, value in sample.get("cpu_profile_us", {}).items():
             cpu_samples[slot].append(value)
         if "plugin_total_ms" in sample:
@@ -413,12 +552,21 @@ def run_throughput_case(node, case, args):
         "record_type": "summary",
         "case": case.key,
         "operation": case.operation,
-        "source_precached": True,
+        "source_precached": args.source_mode != "fresh" and not args.gpu_roundtrip,
+        "source_mode": args.source_mode,
         "mode": "throughput",
         "threads": args.threads,
         "inflight": args.inflight,
         "duration_s": elapsed_s,
         "frames": len(samples),
+        "vulkan_full_frames": sum(s["vulkan_pipeline"] for s in samples),
+        "vulkan_temporal_frames": sum(s["vulkan_temporal"] for s in samples),
+        "cuda_full_frames": sum(s["cuda_pipeline"] for s in samples),
+        "cuda_temporal_frames": sum(s["cuda_temporal"] for s in samples),
+        "spatial_misses_per_frame": sum(misses) / len(misses) if misses else None,
+        "gpu_io_frames": sum(s["gpu_io"] for s in samples),
+        "gpu_async_frames": sum(s["gpu_async"] for s in samples),
+        "cuda_bp_frames": sum(s["cuda_bp"] for s in samples),
         "fps": len(samples) / elapsed_s,
         # Retain latency summary names used by existing JSONL consumers.
         "median_ms": percentile(latencies, 50),
@@ -444,7 +592,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("latency", "throughput"),
                         default="latency")
-    parser.add_argument("--preset", choices=("smoke", "standard", "full"),
+    parser.add_argument("--preset", choices=("smoke", "standard", "full", "algo7", "adaptive", "blind", "gain", "upscale", "v4", "defaults", "filters"),
                         default="smoke")
     parser.add_argument("--width", type=int)
     parser.add_argument("--height", type=int)
@@ -461,8 +609,25 @@ def main():
                         help="throughput measurement duration in seconds")
     parser.add_argument("--warmup", type=float, default=2.0,
                         help="throughput warm-up duration in seconds")
-    parser.add_argument("--source-mode", choices=("auto", "dynamic", "static"),
-                        default="auto")
+    parser.add_argument("--source-mode", choices=("auto", "dynamic", "static", "fresh"),
+                        default="auto", help="fresh includes a host Expr pass that writes new planes")
+    parser.add_argument("--source-frames", type=int, default=1,
+                        help="cycle through this many preconverted pans in throughput mode")
+    parser.add_argument("--dense", action="store_true", help="disable sparse routing in the v4 preset")
+    parser.add_argument("--input-bits", type=int, choices=(8, 10, 12, 16, 32), default=32)
+    parser.add_argument("--image", help="RGB still for a natural-image workload (requires Pillow)")
+    parser.add_argument("--fringe", action="store_true", help="benchmark Algo 8 fringe protection")
+    parser.add_argument("--bm", action="store_true", help="include collaborative chroma filtering in v4")
+    backend = parser.add_mutually_exclusive_group()
+    backend.add_argument("--backend", choices=("cpu", "cuda", "vulkan"), help="require this reconstruction backend")
+    backend.add_argument("--cuda-full", dest="backend", action="store_const", const="cuda",
+                         help="alias for --backend cuda")
+    parser.add_argument("--trad", type=int, help="TRecon temporal radius for the filters preset")
+    parser.add_argument("--tsearch", type=int, help="TRecon motion search radius in pixels")
+    parser.add_argument("--gpu-io", action="store_true", help="use R81 GPU frames")
+    parser.add_argument("--gpu-roundtrip", action="store_true",
+                        help="include R81 GPUUpload and GPUDownload on every request")
+    parser.add_argument("--v4-model", choices=("adaptive","area","mix","lanczos","triangle"), default="adaptive")
     parser.add_argument("--namespace", default="lgcr",
                         help="loaded VapourSynth plugin namespace")
     parser.add_argument("--output", default="-")
@@ -473,6 +638,36 @@ def main():
     parser.add_argument("--filter", default="", help="substring matched against case id")
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
+    if args.fringe and args.preset != "v4":
+        parser.error("--fringe requires --preset v4")
+    if args.bm and args.preset != "v4":
+        parser.error("--bm requires --preset v4")
+    if args.dense and args.preset != "v4":
+        parser.error("--dense requires --preset v4")
+    if args.source_frames <= 0 or (args.source_frames > 1 and args.mode != "throughput"):
+        parser.error("--source-frames must be positive and values above 1 require throughput mode")
+    if args.gpu_roundtrip:
+        args.gpu_io = True
+    if args.backend is None:
+        args.backend = "cuda" if args.gpu_io else "cpu"
+    if args.gpu_io and args.backend == "cpu":
+        parser.error("--gpu-io requires a GPU backend")
+    # The final download drains the resident compute stream. With independent
+    # CUDA slots it cannot fence the other streams. Round trips fence each frame.
+    if (args.backend == "cuda" and args.gpu_io and not args.gpu_roundtrip
+            and os.getenv("LGCR_CUDA_SLOTS") in ("2", "3")):
+        parser.error("resident CUDA timing requires one slot. Unset LGCR_CUDA_SLOTS or use --gpu-roundtrip")
+    if args.source_mode == "fresh":
+        if args.mode != "throughput":
+            parser.error("--source-mode fresh requires throughput mode")
+        if args.gpu_io and not args.gpu_roundtrip:
+            parser.error("fresh host frames require --gpu-roundtrip for GPU frame I/O")
+    if (args.trad is not None or args.tsearch is not None) and args.preset != "filters":
+        parser.error("--trad and --tsearch require --preset filters")
+    if args.backend != "cpu" and args.preset not in ("v4", "filters"):
+        parser.error("GPU backends require --preset v4 or filters")
+    if args.preset in ("algo7", "adaptive", "blind", "gain", "upscale", "v4", "defaults", "filters") and args.mode != "throughput":
+        parser.error(f"--preset {args.preset} requires --mode throughput")
     if args.threads < 1:
         parser.error("--threads must be positive")
     if args.inflight is None:
@@ -518,8 +713,10 @@ def main():
         os.environ.pop("LGCR_PROFILE", None)
     core = vs.core
     core.num_threads = args.threads
-    core.std.LoadPlugin(os.environ.get(
-        "LGCR_PLUGIN", os.path.join(root, "liblgcr.so")))
+    plugin = os.path.realpath(os.environ.get("LGCR_PLUGIN", os.path.join(root, "liblgcr.so")))
+    core.std.LoadPlugin(plugin)
+    with open(plugin, "rb") as handle:
+        plugin_hash = hashlib.sha256(handle.read()).hexdigest()
     scalar_enabled = args.compare_scalar
     if scalar_enabled:
         core.std.LoadPlugin(os.environ.get(
@@ -545,25 +742,45 @@ def main():
         "warmup_s": args.warmup if args.mode == "throughput" else None,
         "cpu_model": cpu_model(),
         "compiler": first_line([os.environ.get("CXX", "g++"), "--version"]),
-        "build_config": build_config(root),
+        "build_config": build_config(root) if os.path.dirname(plugin) == root else None,
+        "plugin_sha256": plugin_hash,
+        "input_bits": args.input_bits,
+        "source_frames": args.source_frames,
+        "source_mode": args.source_mode,
+        "image": os.path.basename(args.image) if args.image else None,
+        "namespace": args.namespace,
+        "backend": args.backend,
+        "cuda_full": args.backend == "cuda",
+        "gpu_io": args.gpu_io,
+        "gpu_roundtrip": args.gpu_roundtrip,
     }
     print(json.dumps(metadata, sort_keys=True), file=output, flush=True)
 
     try:
         for case in cases:
-            static_source = (args.source_mode == "static" or
+            static_source = (args.source_mode in ("static", "fresh") or
                              (args.source_mode == "auto" and args.mode == "throughput"))
-            source_length = 1 if static_source else args.iterations + 2
-            source = make_source(core, case, source_length, static_source)
+            source_length = args.source_frames if static_source else args.iterations + 2
+            source = make_source(core, case, source_length, static_source, args.image,
+                                 args.gpu_io and not args.gpu_roundtrip, args.input_bits)
+            if args.source_mode == "fresh":
+                # A cached loop can hide registration and pool pressure on
+                # Classic. Force a fresh allocation for every input plane.
+                delta = "0.00001526" if args.input_bits == 32 else "1"
+                source = core.std.Expr(source, expr=[f"x {delta} +", f"x {delta} -", f"x {delta} +"])
+            if args.gpu_roundtrip:
+                source = source.std.GPUUpload()
             kwargs = case.kwargs()
             plugin = getattr(core, args.namespace)
             node = getattr(plugin, case.operation)(source, **kwargs)
+            if args.gpu_roundtrip:
+                node = node.std.GPUDownload()
             scalar = (getattr(core.lgcr_scalar, case.operation)(source, **kwargs)
                       if scalar_enabled else None)
 
             if args.mode == "throughput":
                 if not static_source:
-                    parser.error("throughput mode requires --source-mode auto or static")
+                    parser.error("throughput mode requires --source-mode auto, static or fresh")
                 if scalar is not None:
                     parser.error("--compare-scalar is only supported in latency mode")
                 summary = run_throughput_case(node, case, args)
@@ -577,6 +794,7 @@ def main():
                     summary["scaling_efficiency"] = (
                         speedup / (args.threads / reference_threads))
                 print(json.dumps(summary, sort_keys=True), file=output, flush=True)
+                del node, source
                 continue
 
             # Warm geometry, LUTs, code paths, and the frame allocator twice.

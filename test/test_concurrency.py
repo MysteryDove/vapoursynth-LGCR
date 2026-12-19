@@ -43,9 +43,10 @@ def digest(frame):
 
 for threads in (1, 8, 16):
     core.num_threads = threads
-    for algo in (2, 4, 6):
+    for algo, bp in ((2, 0), (4, 0), (6, 0), (7, 0), (6, .25), (7, .5), (7, 1)):
         node = core.lgcr.Recon(source, kernel="lanczos", taps=3,
-                                strength=0.8, algo=algo, sparse=1)
+                                strength=0.8, algo=algo, sparse=1, bp=bp,
+                                bpkernel=("adaptive" if bp == 1 else "auto") if algo == 7 else "area")
         futures = [node.get_frame_async(n) for n in range(24)]
         frames = [future.result() for future in futures]
         checksums = [digest(frame) for frame in frames]

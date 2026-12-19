@@ -1,8 +1,8 @@
-"""Scalar NumPy reference for lgcr.Downsample.
+"""NumPy reference for lgcr.Downsample.
 
-This intentionally favors a direct formula transcription over speed. Tests use
-small arrays to pin the polyphase baseline, direction/gate math, and quality-2
-candidate decision independently from the C++ row-ring implementation.
+This intentionally favors a direct formula transcription over speed. Small
+arrays pin the polyphase baseline, direction gates, quality-2 candidates and
+quality-3 chroma filtering independently of the C++ row rings.
 """
 
 from __future__ import annotations
@@ -235,12 +235,78 @@ def _pixel_candidates(y_plane: np.ndarray, u_plane: np.ndarray, v_plane: np.ndar
     return [soft, values[2], values[3], values[4]], gate
 
 
+def _adaptive_axis(chroma: np.ndarray, shift: float, kernel: str,
+                   strength: float) -> np.ndarray:
+    """Quality 3 on the last axis. The leading axis contains U and V."""
+    n = chroma.shape[-1]
+    starts, weights = _weights(n, kernel, shift)
+    indices = starts[:, None] + np.arange(weights.shape[1])
+    base = np.sum(np.take(chroma, indices, axis=-1, mode="clip") * weights, axis=-1)
+    half = shift == 0
+    centers = 2 * np.arange(n // 2) + int(shift > 0)
+    offsets = np.arange(-4, 6 if half else 5)
+    taps = np.take(chroma, centers[:, None] + offsets, axis=-1, mode="clip")
+
+    def dot(a, b):
+        return np.sum(a * b, axis=(0, -1))
+
+    gradient = np.diff(taps, axis=-1)
+    g = gradient[..., 2:-2]
+    lag2 = taps[..., 3:-1] - taps[..., 1:-3]
+    lag4 = taps[..., 4:] - taps[..., :-4]
+    energy = dot(g, g)
+    corr = dot(g, gradient[..., 1:-3] + gradient[..., 3:-1])
+    cosine = 0.5 * corr / (energy + 1e-6)
+    energy2 = dot(lag2, lag2)
+    energy4 = dot(lag4, lag4)
+    repeat = (0.5 * energy4 - energy2) / (energy2 + 1e-6)
+    span = taps[..., -1:] - taps[..., :1]
+    span2 = dot(span, span)
+    ramp = np.clip(np.minimum(span2 / (energy + 1e-6) - 2, 6 * (1 - cosine)), 0, 1)
+    if half:
+        flank = taps[..., 3:4] - taps[..., 6:7]
+        flank2 = dot(flank, flank)
+        limit = energy - 0.2 * np.minimum(energy, span2)
+        gain = np.minimum(limit, span2 + flank2 + 0.25 * energy) / (energy + 1e-6)
+        cutoff = np.minimum(0.50, 0.85 + repeat)
+    else:
+        support = 8 * span2 + 0.25 * (energy + np.abs(corr))
+        gain = 0.55 * np.minimum(energy, support) / (energy + 1e-6)
+        cutoff = 0.65 + np.minimum(0, repeat)
+    edge = gain * np.clip(3 * (0.65 - cosine), 0, 1)
+    edge *= np.clip((6 if half else 4) * (cosine + cutoff), 0, 1)
+    edge = np.maximum(edge, 0.40 * ramp)
+    alias = np.clip(1 - 8 * cosine, 0, 1) * np.clip(5 * (-0.65 - repeat), 0, 1)
+    box = np.ones(4) / 4
+    triangle = np.convolve(box, box)
+    if half:
+        triangle = np.convolve(triangle, [0.5, 0.5])
+    low = np.sum(taps[..., 1:-1] * triangle, axis=-1)
+    local = taps[..., 3:-3]
+    center = local[..., 1:-1].mean(axis=-1)
+    value = np.clip(base + edge * (center - base), local.min(axis=-1), local.max(axis=-1))
+    value += alias * (low - value)
+    if half:
+        guard = span2 + np.abs(corr + energy)
+        pair_weight = 0.75 * np.clip((np.minimum(flank2, energy4) - guard) / (energy + 1e-6), 0, 1)
+        box_weight = 0.25 * np.clip((np.minimum(energy, energy4) - guard) / (energy + 1e-6), 0, 1)
+        box_mean = np.sum(local * np.array([1, 2, 2, 1]), axis=-1) / 6
+        value += pair_weight * (center - value) + box_weight * (box_mean - value)
+    return base + strength * (value - base)
+
+
 def downsample_reference(y_plane: np.ndarray, u_plane: np.ndarray,
                          v_plane: np.ndarray, quality: int = 0,
                          kernel: str = "spline36", strength: float = 1.0,
                          loc: str = "left") -> tuple[np.ndarray, np.ndarray]:
     """Return normalized float U/V reference arrays on the 4:2:0 grid."""
     shift_x, shift_y = _LOCATIONS[loc]
+    if quality == 3 and strength > 0:
+        uv = np.stack([u_plane, v_plane]).astype(np.float64)
+        horizontal = _adaptive_axis(uv, shift_x, kernel, strength)
+        result = _adaptive_axis(horizontal.swapaxes(-2, -1), shift_y, kernel, strength)
+        u, v = result.swapaxes(-2, -1).astype(np.float32)
+        return u, v
     base_u = _baseline(u_plane, kernel, shift_x, shift_y)
     base_v = _baseline(v_plane, kernel, shift_x, shift_y)
     if strength == 0:

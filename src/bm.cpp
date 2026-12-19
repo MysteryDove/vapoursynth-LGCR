@@ -28,187 +28,201 @@ struct PatchMatch {
 void insertMatch(std::array<PatchMatch, maxGroup> &matches, int &count,
                  const PatchMatch &candidate) {
     int position = std::min(count, maxGroup - 1);
-    if (count == maxGroup && candidate.cost >= matches[maxGroup - 1].cost)
-        return;
+    if (count == maxGroup && candidate.cost >= matches[maxGroup - 1].cost) return;
     if (count < maxGroup)
         ++count;
     while (position > 0 && candidate.cost < matches[position - 1].cost) {
-        if (position < maxGroup)
-            matches[position] = matches[position - 1];
+        matches[position] = matches[position - 1];
         --position;
     }
     matches[position] = candidate;
 }
 
-void haarForward(float *values, int count) {
-    std::array<float, patchSize> temporary{};
-    for (int length = count; length > 1; length /= 2) {
-        const int half = length / 2;
-        for (int i = 0; i < half; ++i) {
-            const float a = values[2 * i];
-            const float b = values[2 * i + 1];
-            temporary[i] = (a + b) * invSqrt2;
-            temporary[half + i] = (a - b) * invSqrt2;
+#if LGCR_SIMD
+// Transpose four rows within each 128-bit block. On AVX2 the final
+// exchange joins the upper and lower halves of each eight-pixel column.
+inline void transpose4(FloatVec *v) {
+    const auto a = hn::InterleaveLower(v[0], v[1]);
+    const auto b = hn::InterleaveUpper(df, v[0], v[1]);
+    const auto c = hn::InterleaveLower(v[2], v[3]);
+    const auto d = hn::InterleaveUpper(df, v[2], v[3]);
+    v[0] = hn::BitCast(df, hn::InterleaveLower(hn::BitCast(dd, a), hn::BitCast(dd, c)));
+    v[1] = hn::BitCast(df, hn::InterleaveUpper(dd, hn::BitCast(dd, a), hn::BitCast(dd, c)));
+    v[2] = hn::BitCast(df, hn::InterleaveLower(hn::BitCast(dd, b), hn::BitCast(dd, d)));
+    v[3] = hn::BitCast(df, hn::InterleaveUpper(dd, hn::BitCast(dd, b), hn::BitCast(dd, d)));
+}
+
+inline void transpose(FloatVec *v) {
+    transpose4(v);
+    transpose4(v + 4);
+    if constexpr (kLanes == 8) {
+        for (int i = 0; i < 4; ++i) {
+            const auto lo = v[i], hi = v[i + 4];
+            v[i] = hn::ConcatLowerLower(df, hi, lo);
+            v[i + 4] = hn::ConcatUpperUpper(df, hi, lo);
         }
-        std::copy_n(temporary.data(), length, values);
-    }
-}
-
-void haarInverse(float *values, int count) {
-    std::array<float, patchSize> temporary{};
-    for (int length = 2; length <= count; length *= 2) {
-        const int half = length / 2;
-        for (int i = 0; i < half; ++i) {
-            const float a = values[i];
-            const float b = values[half + i];
-            temporary[2 * i] = (a + b) * invSqrt2;
-            temporary[2 * i + 1] = (a - b) * invSqrt2;
-        }
-        std::copy_n(temporary.data(), length, values);
-    }
-}
-
-#ifndef __AVX2__
-void haar2DForward(float *patch) {
-    std::array<float, patchSize> column{};
-    for (int y = 0; y < patchSize; ++y)
-        haarForward(patch + y * patchSize, patchSize);
-    for (int x = 0; x < patchSize; ++x) {
-        for (int y = 0; y < patchSize; ++y)
-            column[y] = patch[y * patchSize + x];
-        haarForward(column.data(), patchSize);
-        for (int y = 0; y < patchSize; ++y)
-            patch[y * patchSize + x] = column[y];
-    }
-}
-
-void haar2DInverse(float *patch) {
-    std::array<float, patchSize> column{};
-    for (int x = 0; x < patchSize; ++x) {
-        for (int y = 0; y < patchSize; ++y)
-            column[y] = patch[y * patchSize + x];
-        haarInverse(column.data(), patchSize);
-        for (int y = 0; y < patchSize; ++y)
-            patch[y * patchSize + x] = column[y];
-    }
-    for (int y = 0; y < patchSize; ++y)
-        haarInverse(patch + y * patchSize, patchSize);
-}
-#endif
-
-#ifdef __AVX2__
-inline __m256 loadChromaGroup(const float *u, const float *v, int offset) {
-    const __m128 uValues = _mm_loadu_ps(u + offset * maxGroup);
-    const __m128 vValues = _mm_loadu_ps(v + offset * maxGroup);
-    return _mm256_insertf128_ps(_mm256_castps128_ps256(uValues), vValues, 1);
-}
-
-inline void storeChromaGroup(float *u, float *v, int offset, __m256 values) {
-    _mm_storeu_ps(u + offset * maxGroup, _mm256_castps256_ps128(values));
-    _mm_storeu_ps(v + offset * maxGroup, _mm256_extractf128_ps(values, 1));
-}
-
-void haarLanesForward(__m256 *values) {
-    __m256 temporary[patchSize];
-    const __m256 scale = _mm256_set1_ps(invSqrt2);
-    for (int length = patchSize; length > 1; length /= 2) {
-        const int half = length / 2;
-        for (int i = 0; i < half; ++i) {
-            const __m256 a = values[2 * i];
-            const __m256 b = values[2 * i + 1];
-            temporary[i] = _mm256_mul_ps(_mm256_add_ps(a, b), scale);
-            temporary[half + i] = _mm256_mul_ps(_mm256_sub_ps(a, b), scale);
-        }
-        for (int i = 0; i < length; ++i)
-            values[i] = temporary[i];
-    }
-}
-
-void haarLanesInverse(__m256 *values) {
-    __m256 temporary[patchSize];
-    const __m256 scale = _mm256_set1_ps(invSqrt2);
-    for (int length = 2; length <= patchSize; length *= 2) {
-        const int half = length / 2;
-        for (int i = 0; i < half; ++i) {
-            const __m256 a = values[i];
-            const __m256 b = values[half + i];
-            temporary[2 * i] = _mm256_mul_ps(_mm256_add_ps(a, b), scale);
-            temporary[2 * i + 1] = _mm256_mul_ps(_mm256_sub_ps(a, b), scale);
-        }
-        for (int i = 0; i < length; ++i)
-            values[i] = temporary[i];
     }
 }
 #endif
 
-void haar2DForwardGroups(float *u, float *v, int groupCount) {
-#ifdef __AVX2__
-    (void)groupCount;
-    __m256 values[patchSize];
-    for (int y = 0; y < patchSize; ++y) {
-        for (int x = 0; x < patchSize; ++x)
-            values[x] = loadChromaGroup(u, v, y * patchSize + x);
-        haarLanesForward(values);
-        for (int x = 0; x < patchSize; ++x)
-            storeChromaGroup(u, v, y * patchSize + x, values[x]);
+using B = NativeBackend;
+using Vec = B::Vec;
+
+// Detail coefficients stay in their odd slots. All coefficients except
+// DC have the same threshold, so the permutation cancels in the inverse.
+// Keep each Haar level rounded before the next butterfly. Fusing a
+// multiply across levels can change decisions near the hard threshold.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+template <int N, bool Inverse, int Step = 1>
+inline void haar(Vec *values) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    // Static pair indices keep the working set in registers.
+    if constexpr (Step < N) {
+        const Vec scale = B::set1(invSqrt2);
+        constexpr int gap = Inverse ? N / (2 * Step) : Step;
+        for (int i = 0; i < N; i += 2 * gap) {
+            const Vec a = values[i], b = values[i + gap];
+            values[i] = B::mul(B::add(a, b), scale);
+            values[i + gap] = B::mul(B::sub(a, b), scale);
+        }
+        haar<N, Inverse, 2 * Step>(values);
     }
-    for (int x = 0; x < patchSize; ++x) {
-        for (int y = 0; y < patchSize; ++y)
-            values[y] = loadChromaGroup(u, v, y * patchSize + x);
-        haarLanesForward(values);
-        for (int y = 0; y < patchSize; ++y)
-            storeChromaGroup(u, v, y * patchSize + x, values[y]);
+}
+
+constexpr int area = patchSize * patchSize;
+using Matches = std::array<PatchMatch, maxGroup>;
+template <int Count> using Patches = std::array<float, Count * area>;
+
+// On four-lane targets transpose the left and right halves separately.
+// Each lane then holds one independent row for the horizontal pass.
+template <bool Inverse>
+inline void horizontal(const float *src, int stride, float *dst) {
+    for (int y = 0; y < patchSize; y += B::lanes) {
+        Vec v[patchSize];
+        for (int x = 0; x < patchSize; x += B::lanes)
+            for (int i = 0; i < B::lanes; ++i)
+                v[x + i] = B::load(src + (y + i) * stride + x);
+#if LGCR_SIMD
+        transpose(v);
+#endif
+        haar<patchSize, Inverse>(v);
+#if LGCR_SIMD
+        transpose(v);
+#endif
+        for (int x = 0; x < patchSize; x += B::lanes)
+            for (int i = 0; i < B::lanes; ++i)
+                B::store(dst + (y + i) * patchSize + x, v[x + i]);
     }
+}
+
+template <bool Inverse>
+inline void vertical(float *patch) {
+    for (int x = 0; x < patchSize; x += B::lanes) {
+        Vec v[patchSize];
+        for (int y = 0; y < patchSize; ++y)
+            v[y] = B::load(patch + y * patchSize + x);
+        haar<patchSize, Inverse>(v);
+        for (int y = 0; y < patchSize; ++y)
+            B::store(patch + y * patchSize + x, v[y]);
+    }
+}
+
+template <int Count>
+int filterPlane(const Plane &src, const Matches &matches, float threshold, Patches<Count> &patches) {
+    for (int k = 0; k < Count; ++k) {
+        float *patch = patches.data() + k * area;
+        horizontal<false>(src.row(matches[k].y) + matches[k].x, src.stride, patch);
+        vertical<false>(patch);
+    }
+
+    // Process the same spatial coefficients in two or four patches at once.
+    // The retained count determines a single weight shared by U and V.
+    int retained = 0;
+    for (int i = 0; i < area; i += B::lanes) {
+        Vec v[Count];
+        for (int k = 0; k < Count; ++k)
+            v[k] = B::load(patches.data() + k * area + i);
+        haar<Count, false>(v);
+        for (int k = 0; k < Count; ++k) {
+#if LGCR_SIMD
+            auto drop = hn::Lt(hn::Abs(v[k]), hn::Set(df, threshold));
+            if (i == 0 && k == 0) drop = hn::AndNot(hn::FirstN(df, 1), drop);
+            retained += kLanes - int(hn::CountTrue(df, drop));
+            v[k] = hn::IfThenZeroElse(drop, v[k]);
 #else
-    std::array<float, patchSize * patchSize> patch{};
-    for (float *plane : { u, v }) {
-        for (int k = 0; k < groupCount; ++k) {
-            for (int offset = 0; offset < patchSize * patchSize; ++offset)
-                patch[offset] = plane[offset * maxGroup + k];
-            haar2DForward(patch.data());
-            for (int offset = 0; offset < patchSize * patchSize; ++offset)
-                plane[offset * maxGroup + k] = patch[offset];
-        }
-    }
+            if ((i || k) && std::fabs(v[k]) < threshold)
+                v[k] = 0.0f;
+            else
+                ++retained;
 #endif
+        }
+        haar<Count, true>(v);
+        for (int k = 0; k < Count; ++k)
+            B::store(patches.data() + k * area + i, v[k]);
+    }
+
+    for (int k = 0; k < Count; ++k) {
+        float *patch = patches.data() + k * area;
+        vertical<true>(patch);
+        horizontal<true>(patch, patchSize, patch);
+    }
+    return retained;
 }
 
-void haar2DInverseGroups(float *u, float *v, int groupCount) {
-#ifdef __AVX2__
-    (void)groupCount;
-    __m256 values[patchSize];
-    for (int x = 0; x < patchSize; ++x) {
-        for (int y = 0; y < patchSize; ++y)
-            values[y] = loadChromaGroup(u, v, y * patchSize + x);
-        haarLanesInverse(values);
-        for (int y = 0; y < patchSize; ++y)
-            storeChromaGroup(u, v, y * patchSize + x, values[y]);
-    }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
+
+template <int Count>
+void clampPatches(const Plane &src, const Matches &matches, Patches<Count> &patches) {
+    // Recompute one row of extrema at a time from the immutable input.
+    // No arrays of minima or maxima need to survive the transform.
     for (int y = 0; y < patchSize; ++y) {
-        for (int x = 0; x < patchSize; ++x)
-            values[x] = loadChromaGroup(u, v, y * patchSize + x);
-        haarLanesInverse(values);
-        for (int x = 0; x < patchSize; ++x)
-            storeChromaGroup(u, v, y * patchSize + x, values[x]);
-    }
-#else
-    std::array<float, patchSize * patchSize> patch{};
-    for (float *plane : { u, v }) {
-        for (int k = 0; k < groupCount; ++k) {
-            for (int offset = 0; offset < patchSize * patchSize; ++offset)
-                patch[offset] = plane[offset * maxGroup + k];
-            haar2DInverse(patch.data());
-            for (int offset = 0; offset < patchSize * patchSize; ++offset)
-                plane[offset * maxGroup + k] = patch[offset];
+        for (int x = 0; x < patchSize; x += B::lanes) {
+            auto sample = [&](int k) { return B::load(src.row(matches[k].y + y) + matches[k].x + x); };
+            Vec lo = sample(0), hi = lo;
+            for (int k = 1; k < Count; ++k) {
+                const Vec value = sample(k);
+                lo = B::min(lo, value);
+                hi = B::max(hi, value);
+            }
+            for (int k = 0; k < Count; ++k) {
+                float *p = patches.data() + k * area + y * patchSize + x;
+                B::store(p, B::min(hi, B::max(lo, B::load(p))));
+            }
         }
     }
-#endif
 }
 
-int groupSizeFor(int eligible) {
-    if (eligible >= 4) return 4;
-    if (eligible >= 2) return 2;
-    return 1;
+template <int Count>
+void filterGroup(const Plane &sourceU, const Plane &sourceV, const Matches &matches, float threshold,
+                 Plane &u, Plane &v, Plane &weights) {
+    Patches<Count> filteredU, filteredV;
+    int retained = filterPlane<Count>(sourceU, matches, threshold, filteredU);
+    retained += filterPlane<Count>(sourceV, matches, threshold, filteredV);
+    constexpr float window[patchSize] = {0.25f, 0.50f, 0.75f, 1.0f, 1.0f, 0.75f, 0.50f, 0.25f};
+    const float scale = 1.0f / (1.0f + retained);
+    clampPatches<Count>(sourceU, matches, filteredU);
+    clampPatches<Count>(sourceV, matches, filteredV);
+    // Shifted patches can overlap. Accumulate in match order on both axes.
+    for (int k = 0; k < Count; ++k) {
+        for (int y = 0; y < patchSize; ++y) {
+            const int left = matches[k].x, top = matches[k].y + y;
+            float *a = u.row(top) + left, *b = v.row(top) + left, *w = weights.row(top) + left;
+            for (int x = 0; x < patchSize; x += B::lanes) {
+                const int i = k * area + y * patchSize + x;
+                const Vec weight = B::mul(B::mul(B::set1(scale), B::load(window + x)), B::set1(window[y]));
+                B::store(a + x, B::fmadd(weight, B::load(filteredU.data() + i), B::load(a + x)));
+                B::store(b + x, B::fmadd(weight, B::load(filteredV.data() + i), B::load(b + x)));
+                B::store(w + x, B::add(B::load(w + x), weight));
+            }
+        }
+    }
 }
 
 std::vector<int> blockStarts(int extent) {
@@ -224,9 +238,9 @@ std::vector<int> blockStarts(int extent) {
 }
 
 float patchCost(const Plane &guide, const Plane &u, const Plane &v,
-                int ax, int ay, int bx, int by) {
+                int ax, int ay, int bx, int by, float limit) {
     float cost = 0.0f;
-    int samples = 0;
+    constexpr int samples = (patchSize / 2) * (patchSize / 2);
     for (int py = 0; py < patchSize; py += 2) {
         const float *ga = guide.row(ay + py) + ax;
         const float *gb = guide.row(by + py) + bx;
@@ -239,8 +253,10 @@ float patchCost(const Plane &guide, const Plane &u, const Plane &v,
             const float du = ua[px] - ub[px];
             const float dv = va[px] - vb[px];
             cost += dg * dg + 0.25f * (du * du + dv * dv);
-            ++samples;
         }
+        // Each term is nonnegative. Reject only strict overshoots so a
+        // candidate exactly at the threshold is still eligible.
+        if (cost > limit * samples) return std::numeric_limits<float>::infinity();
     }
     return cost / samples;
 }
@@ -281,138 +297,41 @@ void collaborativeChromaFilter(const Plane &guide, Plane &u, Plane &v,
     const float sigma = std::clamp(0.6f * guideSigma, 0.002f, 0.012f);
     const float hardThreshold = 2.7f * sigma;
     const float matchLimit = std::max(4e-5f, 4.0f * guideSigma * guideSigma);
-    constexpr std::array<float, patchSize> window = {
-        0.25f, 0.50f, 0.75f, 1.0f, 1.0f, 0.75f, 0.50f, 0.25f
-    };
     constexpr float blend = 0.65f;
     uint64_t groups = 0;
     uint64_t comparedPatches = 0;
 
     for (const int ay : startsY) {
         for (const int ax : startsX) {
-            std::array<PatchMatch, maxGroup> matches{};
+            Matches matches{};
             int matchCount = 0;
-            std::array<int, 25> candidateX{};
-            std::array<int, 25> candidateY{};
-            int candidateCount = 0;
-
+            // Clamping is monotone in each axis. Skip repeated edge coordinates
+            // without changing the scan order used to break ties.
+            int previousY = -1;
             for (int dy = -searchRadius; dy <= searchRadius; dy += searchStep) {
+                const int by = std::clamp(ay + dy, 0, sourceU.h - patchSize);
+                if (by == previousY) continue;
+                previousY = by;
+                int previousX = -1;
                 for (int dx = -searchRadius; dx <= searchRadius; dx += searchStep) {
                     const int bx = std::clamp(ax + dx, 0, sourceU.w - patchSize);
-                    const int by = std::clamp(ay + dy, 0, sourceU.h - patchSize);
-                    bool duplicate = false;
-                    for (int i = 0; i < candidateCount; ++i) {
-                        if (candidateX[i] == bx && candidateY[i] == by) {
-                            duplicate = true;
-                            break;
-                        }
-                    }
-                    if (duplicate)
-                        continue;
-                    candidateX[candidateCount] = bx;
-                    candidateY[candidateCount] = by;
-                    ++candidateCount;
+                    if (bx == previousX) continue;
+                    previousX = bx;
                     const float cost = bx == ax && by == ay
                         ? 0.0f
-                        : patchCost(*matchGuide, sourceU, sourceV, ax, ay, bx, by);
-                    insertMatch(matches, matchCount, { cost, bx, by });
+                        : patchCost(*matchGuide, sourceU, sourceV, ax, ay, bx, by, matchLimit);
+                    if (cost <= matchLimit)
+                        insertMatch(matches, matchCount, { cost, bx, by });
                     ++comparedPatches;
                 }
             }
 
-            int eligible = 0;
-            while (eligible < matchCount && matches[eligible].cost <= matchLimit)
-                ++eligible;
-            const int groupCount = groupSizeFor(eligible);
-            if (groupCount < 2)
+            if (matchCount >= 4)
+                filterGroup<4>(sourceU, sourceV, matches, hardThreshold, u, v, weights);
+            else if (matchCount >= 2)
+                filterGroup<2>(sourceU, sourceV, matches, hardThreshold, u, v, weights);
+            else
                 continue;
-
-            std::array<float, maxGroup * patchSize * patchSize> filteredU{};
-            std::array<float, maxGroup * patchSize * patchSize> filteredV{};
-            std::array<float, patchSize * patchSize> minU{};
-            std::array<float, patchSize * patchSize> maxU{};
-            std::array<float, patchSize * patchSize> minV{};
-            std::array<float, patchSize * patchSize> maxV{};
-            minU.fill(std::numeric_limits<float>::infinity());
-            maxU.fill(-std::numeric_limits<float>::infinity());
-            minV.fill(std::numeric_limits<float>::infinity());
-            maxV.fill(-std::numeric_limits<float>::infinity());
-
-            for (int k = 0; k < groupCount; ++k) {
-                for (int py = 0; py < patchSize; ++py) {
-                    const float *sourceURow = sourceU.row(matches[k].y + py) + matches[k].x;
-                    const float *sourceVRow = sourceV.row(matches[k].y + py) + matches[k].x;
-                    for (int px = 0; px < patchSize; ++px) {
-                        const int offset = py * patchSize + px;
-                        const int grouped = offset * maxGroup + k;
-                        const float valueU = sourceURow[px];
-                        const float valueV = sourceVRow[px];
-                        filteredU[grouped] = valueU;
-                        filteredV[grouped] = valueV;
-                        minU[offset] = std::min(minU[offset], valueU);
-                        maxU[offset] = std::max(maxU[offset], valueU);
-                        minV[offset] = std::min(minV[offset], valueV);
-                        maxV[offset] = std::max(maxV[offset], valueV);
-                    }
-                }
-            }
-            haar2DForwardGroups(filteredU.data(), filteredV.data(), groupCount);
-
-            int retained = 0;
-            for (int coefficient = 0; coefficient < patchSize * patchSize; ++coefficient) {
-                float *valuesU = filteredU.data() + coefficient * maxGroup;
-                float *valuesV = filteredV.data() + coefficient * maxGroup;
-                haarForward(valuesU, groupCount);
-                haarForward(valuesV, groupCount);
-                for (int k = 0; k < groupCount; ++k) {
-                    const bool preserveDC = coefficient == 0 && k == 0;
-                    if (!preserveDC && std::fabs(valuesU[k]) < hardThreshold)
-                        valuesU[k] = 0.0f;
-                    else
-                        ++retained;
-                    if (!preserveDC && std::fabs(valuesV[k]) < hardThreshold)
-                        valuesV[k] = 0.0f;
-                    else
-                        ++retained;
-                }
-                haarInverse(valuesU, groupCount);
-                haarInverse(valuesV, groupCount);
-            }
-
-            haar2DInverseGroups(filteredU.data(), filteredV.data(), groupCount);
-            for (int k = 0; k < groupCount; ++k) {
-                for (int offset = 0; offset < patchSize * patchSize; ++offset) {
-                    const int grouped = offset * maxGroup + k;
-                    filteredU[grouped] = std::clamp(
-                        filteredU[grouped], minU[offset], maxU[offset]);
-                    filteredV[grouped] = std::clamp(
-                        filteredV[grouped], minV[offset], maxV[offset]);
-                }
-            }
-
-            const float groupWeight = 1.0f / (1.0f + retained);
-            std::array<float, patchSize * patchSize> patchWeights{};
-            for (int py = 0; py < patchSize; ++py) {
-                for (int px = 0; px < patchSize; ++px) {
-                    const int offset = py * patchSize + px;
-                    patchWeights[offset] = groupWeight * window[px] * window[py];
-                }
-            }
-            for (int k = 0; k < groupCount; ++k) {
-                for (int py = 0; py < patchSize; ++py) {
-                    float *sumU = u.row(matches[k].y + py) + matches[k].x;
-                    float *sumV = v.row(matches[k].y + py) + matches[k].x;
-                    float *sumW = weights.row(matches[k].y + py) + matches[k].x;
-                    for (int px = 0; px < patchSize; ++px) {
-                        const int offset = py * patchSize + px;
-                        const float weight = patchWeights[offset];
-                        const int grouped = offset * maxGroup + k;
-                        sumU[px] += weight * filteredU[grouped];
-                        sumV[px] += weight * filteredV[grouped];
-                        sumW[px] += weight;
-                    }
-                }
-            }
             ++groups;
         }
     }

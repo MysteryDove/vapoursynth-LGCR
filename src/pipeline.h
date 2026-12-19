@@ -15,7 +15,7 @@ enum class ScalarType : uint8_t { Float32, UInt8, UInt16 };
 enum class BoundaryMode : uint8_t { Clamp, InteriorOnly, ScalarFallback };
 enum class StageSupport : uint8_t { CPU, GPU, CPUAndGPU };
 enum class MemoryDomain : uint8_t { Host, CUDADevice };
-enum class BackendKind : uint8_t { Scalar, AVX2, CUDA };
+enum class BackendKind : uint8_t { Scalar, AVX2, CUDA, NEON };
 
 enum class BufferId : uint8_t {
     InputFrame,
@@ -273,6 +273,21 @@ enum class CpuProfileSlot : uint8_t {
     AffineConsume,
     DetailReconstruct,
     DetailNyquist,
+    V4Soft,
+    V4Fit,
+    V4Direction,
+    V4Apply,
+    V4Estimate,
+    Workset,
+    AffineCandidatePair,
+    AffineMinMaxPair,
+    BPForward,
+    BPAttenuate,
+    BPUpdate,
+    SharpenY,
+    SharpenUV,
+    MotionSearch,
+    TemporalFusion,
     DetailTransfer,
 };
 
@@ -307,6 +322,21 @@ constexpr std::string_view cpuProfileSlotName(CpuProfileSlot slot) {
     case CpuProfileSlot::AffineConsume:               return "affine_consume";
     case CpuProfileSlot::DetailReconstruct:           return "detail_reconstruct";
     case CpuProfileSlot::DetailNyquist:               return "detail_nyquist";
+    case CpuProfileSlot::V4Soft: return "v4_soft";
+    case CpuProfileSlot::V4Fit: return "v4_fit";
+    case CpuProfileSlot::V4Direction: return "v4_direction";
+    case CpuProfileSlot::V4Apply: return "v4_apply";
+    case CpuProfileSlot::V4Estimate: return "v4_estimate";
+    case CpuProfileSlot::Workset: return "workset";
+    case CpuProfileSlot::AffineCandidatePair:         return "affine_candidate_pair";
+    case CpuProfileSlot::AffineMinMaxPair:            return "affine_minmax_pair";
+    case CpuProfileSlot::BPForward:                   return "bp_forward";
+    case CpuProfileSlot::BPAttenuate:                 return "bp_attenuate";
+    case CpuProfileSlot::BPUpdate:                    return "bp_update";
+    case CpuProfileSlot::SharpenY:                    return "sharpen_y";
+    case CpuProfileSlot::SharpenUV:                   return "sharpen_uv";
+    case CpuProfileSlot::MotionSearch:                return "motion_search";
+    case CpuProfileSlot::TemporalFusion:              return "temporal_fusion";
     case CpuProfileSlot::DetailTransfer:              return "detail_transfer";
     }
     return "unknown";

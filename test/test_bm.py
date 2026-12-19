@@ -146,6 +146,32 @@ def test_scaled_and_integer_paths():
     print("BM scaled and integer paths: OK")
 
 
+def test_edge_mask_recipe():
+    for fmt in (vs.YUV420P8, vs.YUV420P16, vs.YUV420PS):
+        noisy = make_noisy_clip(width=96, height=48, length=1)
+
+        def line(n, f):
+            frame = f.copy()
+            np.asarray(frame[0])[:, :48] = .9
+            return frame
+
+        src = noisy.std.ModifyFrame(noisy, line).resize.Bilinear(format=fmt)
+        plain = core.lgcr.Recon(src)
+        denoised = core.lgcr.Recon(src, bm=True)
+        y = core.std.ShufflePlanes(src, 0, vs.GRAY)
+        edges = y.std.Sobel(scale=2).std.Maximum()
+        out = core.std.MaskedMerge(denoised, plain, edges, planes=[1, 2], first_plane=True)
+        a, b, result = [arrays(node.get_frame(0)) for node in (plain, denoised, out)]
+        np.testing.assert_array_equal(result[0], a[0])
+        for p in (1, 2):
+            tol = 1e-6 if fmt == vs.YUV420PS else 0
+            np.testing.assert_allclose(result[p][:, 46:50], a[p][:, 46:50], rtol=0, atol=tol)
+            np.testing.assert_allclose(result[p][:, :36], b[p][:, :36], rtol=0, atol=tol)
+        assert not np.array_equal(a[1], b[1])
+    print("BM edge mask protects line edges and denoises flat areas")
+
+
+test_edge_mask_recipe()
 test_default_off_and_denoising()
 test_constant_preservation()
 test_trecon_switch()

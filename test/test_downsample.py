@@ -97,7 +97,7 @@ def test_constant_and_sample_types():
                                   color=color)
         source = clip.get_frame(0)
         for kernel in ("spline36", "lanczos3", "binomial"):
-            for quality in (0, 1, 2):
+            for quality in (0, 1, 2, 3):
                 frame = core.lgcr.Downsample(
                     clip, kernel=kernel, quality=quality).get_frame(0)
                 assert frame.format.sample_type == fmt.sample_type
@@ -125,16 +125,17 @@ def test_strength_baseline_and_continuity():
     for kernel in ("spline36", "lanczos3", "binomial"):
         baseline = arrays(core.lgcr.Downsample(
             clip, quality=0, kernel=kernel, strength=0).get_frame(0))
-        for quality in (1, 2):
+        for quality in (1, 2, 3):
             candidate = arrays(core.lgcr.Downsample(
                 clip, quality=quality, kernel=kernel, strength=0).get_frame(0))
             for plane in range(3):
                 assert np.array_equal(baseline[plane], candidate[plane]), (
                     f"strength=0 changed with quality={quality}, kernel={kernel}")
-        near_zero = arrays(core.lgcr.Downsample(
-            clip, quality=2, kernel=kernel, strength=1e-5).get_frame(0))
-        delta = max(float(np.max(np.abs(near_zero[p] - baseline[p]))) for p in (1, 2))
-        assert delta <= 1.1e-5, f"strength is discontinuous near zero: {delta}"
+        for quality in (2, 3):
+            near_zero = arrays(core.lgcr.Downsample(
+                clip, quality=quality, kernel=kernel, strength=1e-5).get_frame(0))
+            delta = max(float(np.max(np.abs(near_zero[p] - baseline[p]))) for p in (1, 2))
+            assert delta <= 1.1e-5, f"strength is discontinuous near zero: {delta}"
     print("Downsample baseline identity and strength continuity: OK")
 
 
@@ -150,12 +151,10 @@ def test_numpy_reference():
     clip = make_float_clip(planes)
     for location in LOCATIONS:
         for kernel in ("spline36", "lanczos3", "binomial"):
-            for quality in (0, 1, 2):
-                frame = core.lgcr.Downsample(
-                    clip, loc=location, kernel=kernel,
-                    quality=quality).get_frame(0)
-                ref_u, ref_v = downsample_reference(
-                    *planes, loc=location, kernel=kernel, quality=quality)
+            for quality, strength in ((0, 1), (1, 1), (2, 1), (3, 1), (3, 0.4)):
+                args = dict(loc=location, kernel=kernel, quality=quality, strength=strength)
+                frame = core.lgcr.Downsample(clip, **args).get_frame(0)
+                ref_u, ref_v = downsample_reference(*planes, **args)
                 error = max(
                     float(np.max(np.abs(np.asarray(frame[1]) - ref_u))),
                     float(np.max(np.abs(np.asarray(frame[2]) - ref_v))),
@@ -206,7 +205,7 @@ def test_hull_and_fallbacks():
     u_plane = (-0.30 + 0.55 * side + 0.015 * np.sin(xx * 0.8)).astype(np.float32)
     v_plane = (0.25 - 0.50 * side + 0.012 * np.cos(yy * 0.7)).astype(np.float32)
     clip = make_float_clip((y_plane, u_plane, v_plane))
-    for quality in (0, 1, 2):
+    for quality in (0, 1, 2, 3):
         baseline = core.lgcr.Downsample(clip, quality=quality, strength=0).get_frame(0)
         guided = core.lgcr.Downsample(clip, quality=quality, strength=1).get_frame(0)
         radius = quality + 2
@@ -236,6 +235,7 @@ def test_hull_and_fallbacks():
         np.full((height, width), 0.12, np.float32),
         np.full((height, width), -0.08, np.float32),
     ))
+    # Only the luma-guided modes fall back on isoluminant material.
     for case in (isoluminant, luma_only):
         for quality in (0, 1, 2):
             baseline = arrays(core.lgcr.Downsample(
@@ -262,25 +262,27 @@ def test_hull_and_fallbacks():
         for upsampled in (
                 node.resize.Bilinear(format=F444),
                 node.resize.Spline36(format=F444),
+                core.lgcr.Recon(node, algo=2),
                 core.lgcr.Recon(node)):
             frame = upsampled.get_frame(0)
             errors.append(np.mean([
                 np.mean(np.abs(np.asarray(frame[plane]) - truth[plane]))
                 for plane in (1, 2)
             ]))
-        return float(np.mean(errors))
+        return float(np.mean(errors[:3])), errors[3]
 
     for label, truth in (("soft-chroma", soft_planes),
                          ("direction-mismatch", mismatch_planes)):
         case = make_float_clip(truth)
         baseline_error = roundtrip_mae(
             core.lgcr.Downsample(case, strength=0), truth)
-        for quality in (0, 1, 2):
+        for quality in (0, 1, 2, 3):
             guided_error = roundtrip_mae(
                 core.lgcr.Downsample(case, quality=quality), truth)
-            assert guided_error <= baseline_error * 1.01 + 1e-8, (
-                f"{label} MAE regressed at quality={quality}: "
-                f"{baseline_error} -> {guided_error}")
+            for stage, before, after in zip(("original", "v4"), baseline_error, guided_error):
+                assert after <= before * 1.01 + 1e-8, (
+                    f"{label} {stage} MAE regressed at quality={quality}: "
+                    f"{before} -> {after}")
     print("Downsample hull constraint and fallback gates: OK")
 
 
@@ -312,6 +314,9 @@ def test_quality_ordering():
         upsamplers = (
             node.resize.Bilinear(format=F444),
             node.resize.Spline36(format=F444),
+            # Keep the decoder used to tune the encoder in its original
+            # three-decoder mean. Test the new decoder independently below.
+            core.lgcr.Recon(node, algo=2),
             core.lgcr.Recon(node),
         )
         errors = []
@@ -321,27 +326,152 @@ def test_quality_ordering():
                 np.mean(np.abs(np.asarray(frame[plane]) - planes[plane])[edge])
                 for plane in (1, 2)
             ]))
-        return float(np.mean(errors))
+        old, current = errors[-2:]
+        assert current < old, f"Recon edge MAE regressed: {old} -> {current}"
+        return float(np.mean(errors[:3])), current
 
     for kernel in ("spline36", "lanczos3", "binomial"):
-        baseline = average_edge_mae(core.lgcr.Downsample(
+        baseline, v4_plain = average_edge_mae(core.lgcr.Downsample(
             clip, kernel=kernel, strength=0))
-        quality_errors = [average_edge_mae(core.lgcr.Downsample(
-            clip, kernel=kernel, quality=q)) for q in (0, 1, 2)]
+        quality_errors, v4_errors = zip(*(average_edge_mae(core.lgcr.Downsample(
+            clip, kernel=kernel, quality=q)) for q in (0, 1, 2, 3)))
         assert all(error < baseline for error in quality_errors), (
             f"guided quality did not beat {kernel} baseline: "
             f"{quality_errors} vs {baseline}")
         assert quality_errors[1] <= quality_errors[0]
         assert quality_errors[2] <= quality_errors[1]
+        assert quality_errors[3] < quality_errors[2]
+        assert v4_errors[3] < v4_errors[2]
+        print(f"Downsample {kernel} with Recon v4: base={v4_plain:.7f}, "
+              f"q0={v4_errors[0]:.7f}, q1={v4_errors[1]:.7f}, q2={v4_errors[2]:.7f}, "
+              f"q3={v4_errors[3]:.7f}")
         print(f"Downsample {kernel} average edge MAE: base={baseline:.7f}, "
               f"q0={quality_errors[0]:.7f}, q1={quality_errors[1]:.7f}, "
-              f"q2={quality_errors[2]:.7f}")
+              f"q2={quality_errors[2]:.7f}, q3={quality_errors[3]:.7f}")
+
+
+def test_adaptive_alias_and_bleed():
+    yy, xx = np.mgrid[:96, :112]
+    flat = np.full(xx.shape, 0.5, np.float32)
+    # The 4:2:0 cutoff is 0.25 cycles per input pixel on either axis.
+    # Include purely chromatic detail and patterns aligned with luma.
+    for frequency in (0.12, 0.25, 0.26, 0.27, 0.30, 1 / 3, 0.4):
+        for axis in (xx, yy, xx + 0.35 * yy):
+            wave = np.cos(2 * np.pi * frequency * axis + 0.37).astype(np.float32)
+            clip = make_float_clip((flat, 0.20 * wave, -0.15 * wave))
+            for loc in LOCATIONS:
+                frame = core.lgcr.Downsample(clip, quality=3, loc=loc).get_frame(0)
+                u = np.asarray(frame[1])[7:-7, 7:-7]
+                response = np.sqrt(2 * np.mean(u ** 2)) / 0.20
+                if frequency < 0.25:
+                    assert response > 0.94, f"chroma attenuation at {frequency}, {loc}: {response}"
+                else:
+                    assert response < 0.10, f"chroma alias at {frequency}, {loc}: {response}"
+
+    # A repeating single-pixel stripe and a lone stroke must be treated
+    # differently. Shifting the isolated stroke by one pixel should preserve
+    # its integrated color, including the phase between chroma samples.
+    for loc, widths in (("left", (0, 1, 3)), ("center", (0, 1, 2, 3))):
+        for phase in (0, 1):
+            for width in widths:
+                if width == 0:
+                    mark = (xx - phase) % 4 == 0
+                else:
+                    mark = (xx >= 40 + phase) & (xx < 40 + phase + width)
+                ink = mark.astype(np.float32)
+                planes = (0.2 + 0.6 * ink, 0.2 * ink, -0.2 * ink)
+                clip = make_float_clip(planes)
+                encoded = core.lgcr.Downsample(clip, quality=3, loc=loc)
+                frame = encoded.get_frame(0)
+                profile = np.asarray(frame[1])[12, 6:-6] / 0.2
+                if width == 0:
+                    assert np.max(np.abs(profile - 0.25)) < 2e-5
+                    continue
+                tolerance = 0.12 if loc == "left" and width == 3 else 0.05
+                assert abs(2 * profile.sum() / width - 1) < tolerance
+                if loc == "center" and width == 1:
+                    ref_u, _ = downsample_reference(*planes, quality=3, loc=loc)
+                    np.testing.assert_allclose(np.asarray(frame[1]), ref_u, atol=2e-6)
+                    # A pure two-pixel box preserves area but rings when
+                    # decoded with Spline36. Limit the opposite-color halo.
+                    decoded = encoded.resize.Spline36(format=F444).get_frame(0)
+                    assert np.min(np.asarray(decoded[1])) >= -0.05 * 0.2
+    print("Downsample adaptive passband, alias rejection and stroke coverage: OK")
+
+
+def test_bilinear_stroke_bleed():
+    # Measure the background from one to six pixels outside the ink. The
+    # area check above prevents a faded stroke from winning this test.
+    yy, xx = np.mgrid[-48:48, -48:48]
+    inner = np.maximum(np.abs(xx), np.abs(yy)) < 36
+    for width, limit in ((1, 1.9), (3, 1.52)):
+        errors = []
+        for slope in (0, 0.4, 0.75, 1):
+            for phase in (0.33, 1.33):
+                distance = np.abs((xx + slope * yy) / np.hypot(1, slope) + phase) - width / 2
+                ink = (distance < 0).astype(np.float32)
+                planes = (0.2 + 0.5 * ink, -0.25 + 0.5 * ink, 0.2 - 0.4 * ink)
+                clip = make_float_clip(planes)
+                mask = inner & (distance > 1) & (distance < 6)
+                for loc in LOCATIONS:
+                    encoded = core.lgcr.Downsample(clip, quality=3, loc=loc)
+                    decoded = encoded.resize.Bilinear(format=F444).get_frame(0)
+                    for p in (1, 2):
+                        errors.append(np.mean(np.abs(np.asarray(decoded[p]) - planes[p])[mask]))
+        assert 255 * np.mean(errors) < limit, (width, 255 * np.mean(errors))
+    print("Downsample adaptive Bilinear stroke bleed: OK")
+
+
+def test_adaptive_phase_stability():
+    # A one-pixel pan swaps the two sampling phases. Align the decoded
+    # views before comparing them so actual motion contributes no error.
+    yy, xx = np.mgrid[-48:48, -48:48]
+    inner = np.maximum(np.abs(xx), np.abs(yy)) < 35
+    for loc, limit in (("left", 2.45), ("center", 1.48)):
+        changes = []
+        for width in (0.75, 1, 1.5, 2, 3, 4):
+            for slope in (0, 0.25, 0.5, 0.75):
+                for phase in (0.125, 0.625, 1.125, 1.625):
+                    distance = np.abs((xx + slope * yy) / np.hypot(1, slope) + phase) - width / 2
+                    coverage = np.clip(0.5 - distance, 0, 1).astype(np.float32)
+                    views = []
+                    for offset in (0, 1):
+                        ink = np.roll(coverage, offset, axis=1)
+                        clip = make_float_clip((0.2 + 0.55 * ink, 0.2 * ink, -0.2 * ink))
+                        encoded = core.lgcr.Downsample(clip, quality=3, loc=loc)
+                        decoded = encoded.resize.Bilinear(format=F444).get_frame(0)
+                        views.append(np.roll(np.asarray(decoded[1]), -offset, axis=1))
+                    changes.append(np.mean(np.abs(views[0] - views[1])[inner & (distance < 6)]))
+        delta = 255 * np.mean(changes)
+        assert delta < limit, (loc, delta)
+    print("Downsample adaptive stroke phase stability: OK")
+
+
+def test_adaptive_soft_edges():
+    # Measure the transition and its shoulders up to eight pixels on each side.
+    yy, xx = np.mgrid[-48:48, -48:48]
+    inner = np.maximum(np.abs(xx), np.abs(yy)) < 36
+    errors = []
+    for slope in (0, 0.4, 0.75, 1):
+        distance = (xx + slope * yy) / np.hypot(1, slope) + 0.33
+        ramp = np.clip(0.5 + distance / 4, 0, 1).astype(np.float32)
+        planes = (0.2 + 0.5 * ramp, -0.25 + 0.5 * ramp, 0.2 - 0.4 * ramp)
+        clip = make_float_clip(planes)
+        mask = inner & (np.abs(distance) < 8)
+        for loc in LOCATIONS:
+            encoded = core.lgcr.Downsample(clip, quality=3, loc=loc)
+            decoded = core.lgcr.Recon(encoded, algo=7).get_frame(0)
+            for p in (1, 2):
+                errors.append(np.mean(np.abs(np.asarray(decoded[p]) - planes[p])[mask]))
+    # Keep the mean chroma error below half an 8-bit code value.
+    assert np.mean(errors) < 0.5 / 255
+    print("Downsample adaptive soft edges with Algo7: OK")
 
 
 def test_boundaries_and_invalid_parameters():
     for width, height in ((2, 2), (4, 2), (2, 6), (6, 4), (18, 14)):
         clip = core.std.BlankClip(width=width, height=height, format=F444, length=1)
-        for quality in (0, 1, 2):
+        for quality in (0, 1, 2, 3):
             frame = core.lgcr.Downsample(clip, quality=quality).get_frame(0)
             for plane in range(3):
                 assert np.isfinite(np.asarray(frame[plane])).all()
@@ -354,7 +484,7 @@ def test_boundaries_and_invalid_parameters():
     expect_error(lambda: core.lgcr.Downsample(odd), "odd dimensions")
     expect_error(lambda: core.lgcr.Downsample(subsampled), "YUV420 input")
     expect_error(lambda: core.lgcr.Downsample(rgb), "RGB input")
-    for quality in (-1, 3):
+    for quality in (-1, 4):
         expect_error(lambda quality=quality: core.lgcr.Downsample(
             valid, quality=quality), f"quality={quality}")
     for strength in (-0.01, 1.01, float("nan")):
@@ -362,7 +492,30 @@ def test_boundaries_and_invalid_parameters():
             valid, strength=strength), f"strength={strength}")
     expect_error(lambda: core.lgcr.Downsample(valid, kernel="lanczos"), "kernel")
     expect_error(lambda: core.lgcr.Downsample(valid, loc="middle"), "loc")
+    expect_error(lambda: core.lgcr.Downsample(valid, loc=b"left\x00other"), "loc")
+    expect_error(lambda: core.lgcr.Downsample(valid, kernel=b"spline36\x00other"), "kernel")
     print("Downsample boundary sizes and invalid parameters: OK")
+
+
+def test_parallel_frames():
+    rng = np.random.default_rng(763)
+    sources = [make_float_clip((
+        rng.uniform(0, 1, (30, 68)).astype(np.float32),
+        rng.uniform(-0.3, 0.3, (30, 68)).astype(np.float32),
+        rng.uniform(-0.3, 0.3, (30, 68)).astype(np.float32),
+    )) for _ in range(8)]
+    sequence = core.std.Splice(sources)
+    order = (6, 0, 7, 4, 5, 2, 3, 1)
+    for quality in (0, 1, 2, 3):
+        args = dict(quality=quality, loc="bottomleft", kernel="binomial")
+        filtered = core.lgcr.Downsample(sequence, **args)
+        futures = [filtered.get_frame_async(n) for n in order]
+        for n, future in zip(order, futures):
+            frame = future.result()
+            reference = core.lgcr.Downsample(sources[n], **args).get_frame(0)
+            for plane in range(3):
+                np.testing.assert_array_equal(frame[plane], reference[plane])
+    print("Downsample parallel frame determinism: OK")
 
 
 def test_avx2_scalar_consistency():
@@ -379,7 +532,7 @@ def test_avx2_scalar_consistency():
     ))
     maximum_error = 0.0
     for kernel in ("spline36", "lanczos3", "binomial"):
-        for quality in (0, 1, 2):
+        for quality in (0, 1, 2, 3):
             native = core.lgcr.Downsample(
                 clip, kernel=kernel, quality=quality).get_frame(0)
             scalar = core.lgcr_scalar.Downsample(
@@ -398,6 +551,11 @@ test_numpy_reference()
 test_impulse_siting()
 test_hull_and_fallbacks()
 test_quality_ordering()
+test_adaptive_alias_and_bleed()
+test_bilinear_stroke_bleed()
+test_adaptive_phase_stability()
+test_adaptive_soft_edges()
 test_boundaries_and_invalid_parameters()
+test_parallel_frames()
 test_avx2_scalar_consistency()
 print("OK")

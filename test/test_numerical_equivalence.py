@@ -49,7 +49,9 @@ def make_source(fmt, width, height):
             if fmt.sample_type == vs.FLOAT:
                 np.copyto(target, values)
             else:
-                np.copyto(target, np.rint(np.clip(values, 0.0, 1.0) * scale).astype(target.dtype))
+                # Float chroma is signed. Center it before clipping to the integer range.
+                normalized = values + 0.5 if plane else values
+                np.copyto(target, np.rint(np.clip(normalized, 0.0, 1.0) * scale).astype(target.dtype))
         return result
 
     source444 = blank.std.ModifyFrame(blank, fill)

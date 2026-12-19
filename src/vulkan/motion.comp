@@ -1,0 +1,238 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "temporal.glsl"
+
+// One workgroup per reference and 16x16 block. Each displacement visits
+// the same decimated 8x8 luma samples in row-major order as the CPU.
+// The 13x13 search has 91 paired lanes. Three 32-lane subgroups
+// cover every pair without keeping an extra warp for the halo.
+layout(local_size_x=96) in;
+layout(constant_id=1) const int searchRadius = -1;
+shared float center[64];
+shared float tile[32 * 29];
+shared float zeroCost;
+shared uvec2 winners[gl_WorkGroupSize.x];
+shared uint changed[gl_WorkGroupSize.x];
+
+float luma(TemporalFrame f, ivec2 p, float peak, float scale) {
+    float value = readCode(f.y, f.sy, p);
+    if (storageBits() == 32) return value;
+    precise float q = value * scale;
+    return fma(fma(-q, peak, value), scale, q);
+}
+
+uvec2 cheaper(uvec2 a, uvec2 b) {
+    return a.x < b.x || (a.x == b.x && a.y < b.y) ? a : b;
+}
+
+void consider(inout uvec2 best, ivec2 d, int index, float cost) {
+    if (d == ivec2(0)) zeroCost = cost;
+    // Nonnegative floating-point bit patterns sort by SAD. Break exact
+    // ties by Manhattan distance and then the original candidate order.
+    int key = ((abs(d.x) + abs(d.y)) << 16) | index;
+    best = cheaper(best, uvec2(floatBitsToUint(cost), uint(key)));
+}
+
+uvec2 subgroupBest(uvec2 best) {
+    uint cost = subgroupMin(best.x);
+    uint key = subgroupMin(best.x == cost ? best.y : ~0u);
+    return uvec2(cost, key);
+}
+
+// The default 13x13 search pairs offsets two pixels apart. Splitting each
+// row by bit 1 maps the seven starting columns to consecutive shared banks.
+int pairColumn(int x) { return (x / 4) * 2 + (x & 1) + ((x / 2) & 1) * 14; }
+
+// Multiplication by 19 permutes the 32 slots. Since 29 * 19 mod 32
+// is seven, consecutive candidate rows advance by seven banks while
+// the whole tile stays below 4 KiB even on wave64 hardware.
+int pairRow(int y) { return ((y * 19) & 31) * 29; }
+
+uvec2 searchPairs(TemporalFrame other, ivec2 pos, ivec2 size, ivec2 frame,
+                  int tid, float peak, float scale) {
+    int column = tid % 32;
+    // The last decimated sample is at 14. With a ±6 halo, only
+    // indices 0..26 are used, exactly nine rows per 32 lanes.
+    if (column < 27) {
+        for (int i = tid / 32; i < 27; i += 3) {
+            ivec2 p = pos + ivec2(column, i) - 6;
+            bool inside = all(lessThan(uvec2(p), uvec2(frame)));
+            tile[pairRow(i) + pairColumn(column)] = inside ? luma(other, p, peak, scale) : 0.0;
+        }
+    }
+    barrier();
+
+    uvec2 best = uvec2(~0u);
+    int row = tid / 7, col = tid % 7;
+    int first = (col / 2) * 4 + col % 2;
+    ivec2 d = ivec2(first, row) - 6;
+    ivec2 start = pos + d;
+    if (row < 13 && start.y >= 0 && start.y <= frame.y - size.y) {
+        precise float left = 0.0, right = 0.0;
+        [[dont_unroll]] for (int j = 0; j < size.y; j += 2) {
+            int line = pairRow(row + j) + col;
+            float prev = tile[line];
+            [[unroll]] for (int i = 0; i < 8; ++i) {
+                float next = tile[line + pairColumn(2 * i + 2)];
+                float v = center[(j / 2) * 8 + i];
+                left += abs(v - prev);
+                right += abs(v - next);
+                prev = next;
+            }
+        }
+        int index = row * 13 + first;
+        if (start.x >= 0 && start.x <= frame.x - size.x)
+            consider(best, d, index, left);
+        if (first + 2 < 13 && start.x + 2 >= 0 && start.x + 2 <= frame.x - size.x)
+            consider(best, d + ivec2(2, 0), index + 2, right);
+    }
+    return best;
+}
+
+// Tile large searches in 8x12 displacements. A 24-word pitch steps
+// back eight banks per row, pairing four rows without a 32-bank conflict.
+uvec2 searchTiles(TemporalFrame other, ivec2 pos, ivec2 size, ivec2 frame,
+                  int tid, float peak, float scale, int radius) {
+    const int pitch = 24;
+    ivec2 lo = max(ivec2(-radius), -pos);
+    ivec2 hi = min(ivec2(radius), frame - pos - size);
+    uvec2 best = uvec2(~0u);
+    for (int row = lo.y; row <= hi.y; row += 12) {
+        for (int col = lo.x; col <= hi.x; col += 8) {
+            ivec2 base = ivec2(col, row);
+            for (int j = tid / 32; j < 26; j += 3) {
+                ivec2 p = pos + base + ivec2(tid % 32, j);
+                if (tid % 32 < 22 && all(lessThan(p, frame)))
+                    tile[j * pitch + tid % 32] = luma(other, p, peak, scale);
+            }
+            barrier();
+            ivec2 offset = ivec2(tid % 8, tid / 8);
+            ivec2 d = base + offset;
+            if (all(lessThanEqual(d, hi))) {
+                precise float sad = 0.0;
+                [[dont_unroll]] for (int j = 0; j < size.y; j += 2) {
+                    int line = (offset.y + j) * pitch + offset.x;
+                    [[unroll]] for (int i = 0; i < 8; ++i) {
+                        if (2 * i < size.x)
+                            sad += abs(center[(j / 2) * 8 + i] - tile[line + 2 * i]);
+                    }
+                }
+                int index = (d.y + radius) * (2 * radius + 1) + d.x + radius;
+                consider(best, d, index, sad);
+            }
+            barrier();
+        }
+    }
+    return best;
+}
+
+float validated(float conf, float count, float gate, vec3 residual) {
+    float bias = max(abs(residual.y), abs(residual.z)) / count;
+    float error = gate * gate * max(residual.x / count, 4.0 * bias * bias);
+    return conf * clamp(2.0 - 6.0 * error, 0.0, 1.0);
+}
+
+void main() {
+    int tid = int(gl_LocalInvocationIndex);
+    int ref = int(gl_WorkGroupID.z);
+    TemporalFrame cur = pc.frames.f[0], other = pc.frames.f[ref + 1];
+    ivec2 frame = ivec2(pc.width, pc.height), pos = 16 * ivec2(gl_WorkGroupID.xy);
+    ivec2 size = min(ivec2(16), frame - pos);
+    // The specialized dispatch guarantees full rows. Making the width
+    // constant lets RADV eliminate the entire generic search below.
+    if (searchRadius == 6) size.x = 16;
+    int radius = searchRadius < 0 ? pc.search : searchRadius;
+    float peak = codePeak(), scale = 1.0 / peak;
+    float count = float(((size.x + 1) / 2) * ((size.y + 1) / 2));
+
+    ivec2 local = 2 * ivec2(tid % 8, tid / 8);
+    bool different = false;
+    if (all(lessThan(local, size))) {
+        float v = luma(cur, pos + local, peak, scale);
+        center[tid] = v;
+        different = v != luma(other, pos + local, peak, scale);
+    }
+    uint vote = subgroupMax(uint(different));
+    if (subgroupElect()) changed[gl_SubgroupID] = vote;
+    barrier();
+    uint needSearch = 0u;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) needSearch |= changed[i];
+    if (needSearch != 0u) {
+        uvec2 best;
+        if (radius == 6 && size.x == 16) best = searchPairs(other, pos, size, frame, tid, peak, scale);
+        else best = searchTiles(other, pos, size, frame, tid, peak, scale, radius);
+        best = subgroupBest(best);
+        if (subgroupElect()) winners[gl_SubgroupID] = best;
+        barrier();
+    }
+
+    // Finish the reduction and validate with one subgroup. Use active
+    // ranks so no fixed warp width or full-subgroup feature is required.
+    if (gl_SubgroupID != 0u) return;
+    uint lane = subgroupExclusiveAdd(1u), lanes = subgroupAdd(1u);
+    ivec2 d = ivec2(0);
+    float cost = 0.0;
+    if (needSearch != 0u) {
+        uvec2 best = uvec2(~0u);
+        for (uint i = lane; i < gl_NumSubgroups; i += lanes)
+            best = cheaper(best, winners[i]);
+        best = subgroupBest(best);
+        float minimum = uintBitsToFloat(best.x);
+        cost = zeroCost;
+        if (cost - minimum > 0.1 * pc.tolerance * count) {
+            int index = int(best.y & 0xffffu), side = 2 * radius + 1;
+            d = ivec2(index % side, index / side) - radius;
+            cost = minimum;
+        }
+    }
+
+    // Luma variance uses normalized samples. Validation uses native
+    // codes so signed U/V errors can cancel across the matched edge.
+    dvec2 moments = dvec2(0.0);
+    vec3 residual = vec3(0.0);
+    for (uint i = lane; i < 64u; i += lanes) {
+        ivec2 offset = 2 * ivec2(i % 8u, i / 8u);
+        if (all(lessThan(offset, size))) {
+            double z = double(center[i]);
+            moments += dvec2(z, z * z);
+            ivec2 p = pos + offset;
+            vec3 delta = readPixel(cur, p) - readPixel(other, p + d);
+            residual += vec3(delta.x * delta.x, delta.yz);
+        }
+    }
+    moments = subgroupAdd(moments);
+    residual = subgroupAdd(residual);
+    if (lane != 0u) return;
+
+    moments = count == 64.0 ? moments * (1.0lf / 64.0lf) : moments / double(count);
+    float variance = float(max(0.0lf, moments.y - moments.x * moments.x));
+    float t = pc.tolerance, sad = cost / count;
+    float score = 1.0 / (1.0 + sad * sad * (1.0 / (t * t)));
+    precise float noise = 0.25 * t * t;
+    float conf = score * (variance / (variance + noise));
+    if (d == ivec2(0)) conf = max(conf, 0.9);
+    if (conf >= 0.05) {
+        float gate = 1.0 / (peak * min(0.03, t));
+        float valid = validated(conf, count, gate, residual);
+        // Recheck borderline decisions in the CPU's summation order.
+        // This keeps a single rounding difference from dropping a block.
+        if (abs(valid - 0.05) < 5e-5) {
+            precise vec3 ordered = vec3(0.0);
+            for (int y = 0; y < size.y; y += 2) {
+                [[dont_unroll]] for (int x = 0; x < size.x; x += 2) {
+                    ivec2 p = pos + ivec2(x, y);
+                    vec3 delta = readPixel(cur, p) - readPixel(other, p + d);
+                    ordered += vec3(delta.x * delta.x, delta.yz);
+                }
+            }
+            valid = validated(conf, count, gate, ordered);
+        }
+        conf = valid;
+    }
+    uint packed = (uint(d.x) & 0xffffu) | (uint(d.y) << 16);
+    pc.scratch.vectors[vectorIndex(ref)] = uvec2(packed, floatBitsToUint(conf));
+    if (all(greaterThan(pos, ivec2(0))) && all(lessThan(pos + 16, frame)) && conf >= 0.05)
+        atomicAdd(pc.scratch.matched[ref], 1u);
+}

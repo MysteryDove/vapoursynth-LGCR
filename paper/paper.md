@@ -3,9 +3,13 @@
 **MysteryDove**  
 [github.com/MysteryDove](https://github.com/MysteryDove)
 
-Working paper, version 0.1, 2026-08-09
+Working paper, version 0.2, 2026-12-19
 
 Reference revision: Git tag `paper-v0.1`.
+
+The tag identifies the original study through Section 3.8. Sections 3.9–3.11
+report follow-up experiments on the current implementation. The original
+tables, protocol and archived observations are unchanged.
 
 > Status: the controlled synthetic study is reproducible, but the licensed
 > animation/natural-image corpus is not yet populated. This draft does not
@@ -365,8 +369,10 @@ and ablations are diagnostic and are not corrected for multiple comparisons.
 
 The benchmark implementation, raw CSV files, generated Markdown reports, and
 protocol are under `evaluation/`. The plugin is a C++17 VapourSynth plugin.
-`make eval-results` regenerates all synthetic results; `make check` runs plugin,
-scalar/AVX2, regression, battery, and metric tests.
+The original `make eval-results` target covers development, the main test,
+ablations, siting and phase. Separate targets run the supplemental studies.
+See [Reproducibility and Data Availability](#reproducibility-and-data-availability)
+for the revision and commands for each study.
 
 The non-Jinc study is supplemental. After the main test results were known, a
 development-only screen selected Lanczos4 by the same edge-MAE endpoint. Its
@@ -605,6 +611,242 @@ statistics. The synthetic results establish controlled behavior only. They do
 not establish that released animation contains the assumed edge distribution
 or that viewers prefer any reconstruction.
 
+### 3.9 Algo 7 and the current default
+
+`Recon` defaults to Algo 7 with Spline36, strength 0.8 and up to one
+adaptive back-projection (BP) step for same-size 4:2:0 reconstruction.
+We evaluated this configuration separately after the original analysis.
+This exploratory comparison changes both the reconstruction method and
+the base kernel. The original held-out comparisons retain their original
+method definitions.
+
+**Reconstruction.** Algo 7 starts from the constrained detail transfer in
+Section 2.5. The primary guide uses the overlap of a two-pixel aperture with
+each unit pixel cell, including fractional coverage at the reported chroma
+location. The earlier half-open box model remains available for replication.
+
+In each 5 × 5 chroma window, Algo 7 fits U and V as affine functions of
+luma sampled with area, triangle and cubic filters. It compares the best
+fit with two blurred guides. Even when a sharp guide wins, a blurred
+guide may explain part of the residual along the fitted U/V slopes.
+Evidence of partial blur or disagreement between gradient directions
+pulls the result toward the Algo 6 estimate. The triangle guide can also
+fit soft chroma, so it must meet a stricter error threshold.
+
+**Numerical stability.** At integer siting, area and triangle can produce
+identical guides. Switching to the stricter triangle threshold on a
+rounding difference can then change the reconstruction. We evaluate
+candidate fits in double precision and favor area when the two errors
+differ by at most $10^{-12}$. At equal resolution we read the structure
+tensor directly, including on the last row and column, to avoid losing a
+weak response through interpolation next to a strong edge.
+
+**Adaptive back-projection.** Let $z$ be the refined chroma and $c$ the
+observed 4:2:0 samples. For each sampling operator $D_k$ (area, Lanczos3
+or triangle), let $B_k$ denote its normalized transpose. Frame weights
+$w_k$ sum to one. We form a single residual on the input grid and apply
+local gain $g$ before projecting it back to full resolution.
+
+$$
+r = c - \sum_k w_k D_k z, \qquad
+z^+ = \mathcal{C}_z\left(z + \alpha \sum_k w_k B_k(g\,r)\right).
+$$
+
+- **Sampling uncertainty.** The mixture uses relative fit errors on
+  high-contrast patches and evidence of lobes in the chroma profiles.
+  Blur can make the filters hard to distinguish. On band-limited edges
+  the estimator increases the Lanczos3 weight unless area has clear support.
+- **Compression.** The frame gain $\alpha$ decreases with weak model
+  support. Comparing high-frequency coefficients in aligned and shifted
+  4 × 4 chroma blocks helps detect detail lost to quantization. Together
+  with a curvature measure, this can disable BP for the frame.
+- **Bleeding and ringing.** The local gain discounts large residuals
+  and isolated impulses with high curvature but weak gradients. It
+  penalizes corrections perpendicular or opposite to the U/V curvature
+  vector. The latter penalty relaxes as the Lanczos3 weight rises because negative
+  lobes can require a reversal. The clamp $\mathcal{C}_z$ uses local
+  chroma bounds expanded to include $z$, so a zero update leaves $z$ intact.
+
+Optional collaborative filtering was disabled throughout this comparison.
+
+**Protocol.** We used 64 single-edge scenes (seeds 24000–24063) and 128
+mixed scenes (25000–25127), each 96 × 96 pixels. Clean inputs crossed
+four sampling filters (area, Lanczos3, triangle and bicubic) with left
+and centered siting. For compression tests we used the first two filters
+and encoded mixed scenes as 8-bit intra-only H.264 with x264 at three
+quantizers. We mapped decoded samples to P16 for reconstruction. These
+tests measure the effect of 8-bit compression, with no evidence about
+native 16-bit codecs.
+
+We averaged absolute U and V errors inside a four-pixel horizontal band
+on either side of the known single edge. For mixed scenes we used a 7 × 7
+dilation of pixels whose joint chroma gradient magnitude exceeded 0.03.
+We excluded the outer six pixels in both cases. We averaged conditions
+within each seed before resampling paired seeds 4,000 times. The last
+column gives the percentile interval for the new default minus the
+previous Algo 2 and Lanczos3 default. All entries are in units of
+$10^{-3}$ chroma MAE. The BP ablation uses the same Algo 7 and Spline36
+settings with the projection step disabled.
+
+| Scene | Previous default | BP disabled | New default | Paired 95% interval |
+|---|---:|---:|---:|---:|
+| Single edge, clean | 21.868 | 15.426 | 14.676 | [−9.002, −5.444] |
+| Mixed, clean | 6.884 | 6.161 | 5.339 | [−1.693, −1.399] |
+| Mixed, QP 22 | 8.311 | 7.672 | 7.384 | [−1.051, −0.807] |
+| Mixed, QP 34 | 14.773 | 14.280 | 14.280 | [−0.544, −0.445] |
+| Mixed, QP 40 | 19.417 | 19.004 | 19.004 | [−0.452, −0.376] |
+
+The BP ablation accounts for 0.822 of the 1.545 reduction in clean
+mixed-scene error at the displayed precision. At QP 34 and 40 the two
+Algo 7 columns coincide. Spline16 gave lower mixed-scene errors at all
+three compressed settings (7.311, 14.063 and 18.722). On single edges,
+mean bleed mass fell from 0.03134 to 0.02122 and ringing mass from
+0.00419 to 0.00303. These averages conceal failures. Isoluminant edge
+MAE rose from 0.02938 to 0.02975, and ringing mass on misaligned edges
+rose from 0.00438 to 0.00565. The experiment does not establish
+subjective or temporal improvements.
+
+The [evaluation script](../evaluation/v4_defaults.py) regenerates all
+36,864 observations across twelve configurations. Commands appear under
+[Reproducibility and Data Availability](#reproducibility-and-data-availability).
+
+### 3.10 Algo 8 and the risk of removing intended color
+
+Algo 8 adds a selective correction to Algo 7. A narrow highlight can have
+opposing magenta and green shoulders because the color channels are
+displaced. An artist can also paint the same pair of colors. We use three
+checks before changing the tint $t=(U+V)/2$.
+
+1. **Ridge shape and color support.** We test horizontal and vertical
+   profiles independently. Either can qualify. A candidate needs a bright,
+   nearly neutral peak, opposing shoulders and weak outer tails. For
+   $c=(U-V)/2$, the values four pixels to either side must differ by
+   more than 0.012, and the center must lie outside their interval.
+   This excludes both uniform and monotone $c$ profiles.
+2. **Spatial consistency.** Color that continues along the edge reduces
+   confidence. Where the surrounding image provides independent evidence,
+   a 7 × 7 fit on the input chroma grid tests the displacement model
+   $t \approx b + d_x Y_x + d_y Y_y$, using sampled luma derivatives.
+   The fit can veto a correction but cannot introduce one.
+3. **Reconstruction residual.** Before BP, we test each proposed tint
+   subtraction through an area aperture at the reported chroma location.
+   We scale it down if it would increase the absolute tint error of any
+   affected input sample by more than $2/255$. This budget applies to
+   one proposal at a time. Neighboring edits can have a larger joint effect.
+
+Where proposals overlap, we take the maximum confidence $w$ at each
+pixel. Let $t_0,t_1$ be the tint before and after BP. The BP guard
+removes a fraction $w$ of any increase in tint magnitude. Suppression
+then attenuates the tint that remains.
+
+$$
+t_g = t_1 - w\,\mathrm{sign}(t_1)\max(0,|t_1|-|t_0|), \qquad
+t_{\mathrm{out}} = (1-w)t_g .
+$$
+
+The guard alone returns $t_g$. Both operations subtract equal amounts
+from U and V, preserving Y and U−V before clipping and quantization.
+
+**Paired experiment.** We varied two factors that affect detection,
+stroke length and background color. In each [pair](../evaluation/fringe_lines.py)
+we held luma, endpoints and background fixed. One member carried a
+displacement proportional to the difference between two shifted luma
+profiles. The other had deliberately painted shoulders of opposite
+hue. The reference removed the displacement and retained the paint.
+Each condition crossed 36 orientations at 5° intervals with two phases
+and two sampling filters (area and Lanczos3), using left-sited P16.
+This gave 144 pairs per condition, or 1,152 inputs in all.
+
+Short strokes faded at the ends. Long strokes extended across the
+image. The structured background placed a dip in $c$ across a color
+transition to provide the detector with independent evidence. The
+control had $c=0$ everywhere. We measured mean absolute U/V error
+within four pixels of the visible stroke axis, excluding the image
+border on long strokes. Values are in 8-bit code units. The counts
+compare Algo 8 with Algo 7 on the corresponding target.
+
+| Stroke | Background | Displaced MAE 7 → 8 | Improved | Painted MAE 7 → 8 | Worsened |
+|---|---|---:|---:|---:|---:|
+| Short | Structured | 6.353 → 4.073 | 144 | 1.074 → 1.135 | 10 |
+| Short | $c=0$ | 6.360 → 6.360 | 0 | 0.942 → 0.942 | 0 |
+| Long | Structured | 7.083 → 7.083 | 0 | 0.849 → 0.849 | 0 |
+| Long | $c=0$ | 7.166 → 7.166 | 0 | 0.764 → 0.764 | 0 |
+
+Algo 8 changed only short strokes on structured backgrounds in the
+measured band. The largest change to an intended color was 8.02 code
+units in one chroma channel. A separate set of 864 uninterrupted lines
+with one or two hues also gave identical samples to Algo 7. Those lines
+all had $c=0$, so the color support check alone excludes them. They
+cannot establish whether the later checks protect painted lines.
+
+**Ablation.** We [removed one safeguard at a time](../evaluation/fringe_ablation.py)
+from the CPU implementation, leaving the other checks and suppression
+active. Each row shows the full method followed by the variant on the
+indicated group of 144 pairs. The final column counts painted cases
+with higher error than Algo 7.
+
+| Omitted safeguard | Stroke and background | Displaced MAE | Painted MAE | Painted cases worsened |
+|---|---|---:|---:|---:|
+| Color support | Short, $c=0$ | 6.360 → 3.839 | 0.942 → 1.012 | 0 → 10 |
+| Continuity along the stroke | Long, structured | 7.083 → 4.168 | 0.849 → 3.056 | 0 → 144 |
+| Local displacement fit | Short, structured | 4.073 → 4.068 | 1.135 → 3.041 | 10 → 144 |
+| Residual limit | Short, structured | 4.073 → 4.036 | 1.135 → 1.135 | 10 → 10 |
+| BP guard | Short, structured | 4.073 → 4.073 | 1.135 → 1.135 | 10 → 10 |
+
+The continuity check protected all long painted strokes on structured
+backgrounds at the cost of missing genuine displacements there. For
+short strokes on those backgrounds, the local fit protected 134 painted
+cases with little change in displacement error. Removing the residual
+limit improved mean displacement error but increased the largest
+change to a painted sample from 8.02 to 8.37 code units. The BP guard
+had little effect here. With the guard alone and suppression disabled,
+the short structured group scored 6.352 on displacement and 1.074 on
+paint, close to Algo 7.
+
+These are variations of a few geometries. Their counts cannot estimate
+how often the filter will miss a fringe or mistake paint for a fringe
+in released material.
+
+### 3.11 Downsampling and temporal reconstruction
+
+**Downsampling.** The optional `Downsample(quality=3)` uses joint chroma
+gradients to distinguish isolated strokes from repeating patterns, even at
+constant luma. A narrow pulse receives a blend of local and averaged color.
+Soft transitions receive a correction near their shoulders. Mode 0 remains
+the default.
+
+The [regression tests](../test/test_downsample.py) check how this mode
+handles bleed, motion and soft transitions on 96 × 96 float inputs.
+We used Spline36 at strength 1. The following limits are test criteria
+in 8-bit code units. The current implementation passed all three checks.
+
+- **Stroke bleed.** After bilinear reconstruction, mean absolute U/V
+  error one to six pixels outside the stroke must stay below 1.90 for
+  one-pixel strokes and 1.52 for three-pixel strokes, averaging four
+  slopes, two phases and six chroma locations.
+- **Phase stability.** After aligning a one-pixel pan of a partially
+  covered stroke, the mean absolute change in bilinearly reconstructed
+  U must stay below 2.45 for left siting and 1.48 for centered siting.
+  This check spans six widths, four slopes and four phases.
+- **Soft edges.** Across four slopes and six chroma locations, mean
+  absolute U/V error within eight pixels of a four-pixel ramp's center
+  must stay below 0.50 after Algo 7 reconstruction.
+
+These checks limit different failure modes. Passing them does not
+establish a gain over another downsampler or eliminate flicker.
+
+**Temporal reconstruction.** `TRecon` defaults to Algo 2. With Algo 7
+or 8 it first reconstructs each frame independently. Scene-change flags
+limit the reference window. Integer motion search on 16 × 16 luma blocks
+supplies candidate matches. When both temporal neighbors are available,
+their motion vectors must be opposite. An odd displacement on a subsampled
+axis gives the pair a complementary sampling phase, so agreement between
+the neighbors receives extra weight. A shared U/V weight falls with
+temporal distance, poor motion confidence and pixel disagreement in luma
+or chroma. A separate cap on pixel tolerance limits blending across
+occlusions even when the motion search allows a large error. If no match
+survives, the center frame retains its spatial reconstruction.
+
 ## 4. Discussion
 
 ### 4.1 Answers to the research questions
@@ -712,9 +954,9 @@ filled, the paper should say "animation-style synthetic content," not
 8. **Metrics are signal-domain proxies.** Edge MAE and alpha profiles do not
    model viewing distance, display conversion, or perceptual masking. The
    projection assumes a two-color local boundary.
-9. **No temporal or runtime claim.** Animation cadence, repeated frames,
-   temporal consistency, implementation speed, and memory use are outside the
-   study.
+9. **Temporal scope.** The phase test in Section 3.11 uses a synthetic pan.
+   It cannot establish whether temporal fusion reduces flicker or introduces
+   ghosting on animation with repeated frames and changes in cadence.
 10. **Non-monotonic ablations.** Rescue, anisotropy, and credibility gating do
     not each improve aggregate Jinc3 results. They must not be presented as
     universally beneficial components.
@@ -730,9 +972,9 @@ filled, the paper should say "animation-style synthetic content," not
     needed before making a general kernel-ranking claim.
 13. **Sequential Wada and hybrid study.** The direct Wada comparison was
     designed only after both earlier result sets were observed. Its scenes are
-    new, but they use the same generator. The additive hybrid is not a native
-    EJBF-base implementation, has no optimized plugin path, and visibly harms
-    soft-chroma scenes; its lower aggregate synthetic endpoint is exploratory.
+    new, but they use the same generator. The additive hybrid combines
+    separately reconstructed outputs and visibly harms soft-chroma scenes.
+    Its lower aggregate synthetic endpoint is exploratory.
 
 ### 4.5 Beyond Jinc
 
@@ -780,8 +1022,9 @@ soft-chroma gate; report both objective profiles and a blinded paired preference
 study; and cluster inference by work and shot. Neither the true degradation
 label nor the synthetic condition label may be supplied to that selector. A
 separate frequency/phase sweep should broaden the current axial rescue and
-Nyquist diagnostics. Temporal reconstruction should remain a later extension
-until the single-frame claim is stable.
+Nyquist diagnostics. A separate sequence study should compare Algo 7 and
+Algo 8 with and without temporal fusion, measuring flicker on moving
+highlights and color loss on intentional two-tone strokes.
 
 ## 5. Conclusion
 
@@ -799,22 +1042,49 @@ shows that an exploratory additive hybrid improves co-edges while failing on
 soft chroma. This identifies conditional combination as a testable next step,
 not as a validated replacement method.
 
-The controlled study is technically ready for a transparent GitHub working-
-paper release, and the repository includes an explicit MIT license, but it
-still needs a versioned archival release. It is not ready to claim
-effectiveness on released animation.
-That claim requires the licensed real-domain and subjective evaluation
-specified in the publication plan.
+In the exploratory follow-up, Algo 7 with Spline36 reduced mean edge
+error relative to the previous default. BP reduced error on clean mixed
+scenes by 13%. At QP 34 and 40 the difference vanished at the reported
+precision. Algo 8 reduced error on all 144 short displaced strokes
+with the structured color background, while increasing it on 10 painted
+counterparts. Long strokes and strokes without the required color
+contrast went unchanged. These limits motivate keeping fringe
+suppression optional. Claims about released animation
+still require a licensed corpus and blinded viewing tests.
 
 ## Reproducibility and Data Availability
 
 Source code and evaluation scripts are hosted at
 [MysteryDove/vapoursynth-LGCR](https://github.com/MysteryDove/vapoursynth-LGCR).
-The exact protocol is in `evaluation/protocol.md`; parameters are in
-`evaluation/config.json`; raw rows and generated reports are in
-`evaluation/results/`. Synthetic scenes are generated from fixed seeds and do
-not require external data. Real media are intentionally not bundled; their
-admission contract and empty manifests are under `evaluation/corpora/`.
+The original [protocol](../evaluation/protocol.md), [parameters](../evaluation/config.json)
+and [archived results](../evaluation/results/) belong to `paper-v0.1`.
+Run `python3 -m evaluation.check_paper` to check the original tables.
+To regenerate the old experiments, use a separate checkout of
+`paper-v0.1` because its Make targets write into `evaluation/results/`.
+Run `make eval-results` there for the main experiments and
+`make eval-kernel-study eval-wada-confirm` for the supplemental
+comparisons. Set `VSINCLUDE` to the VapourSynth header directory.
+The admission contract and empty real-domain manifests are under
+`evaluation/corpora/`.
+
+To reproduce Sections 3.9–3.11 on Linux, install VapourSynth, NumPy,
+SciPy, Meson and FFmpeg with libx264. From the repository root of the
+current revision run
+
+```sh
+meson setup build-paper -Dtests=true
+meson compile -C build-paper lgcr
+export LGCR_PLUGIN="$PWD/build-paper/liblgcr.so" OPENBLAS_NUM_THREADS=1
+python3 -m evaluation.v4_defaults --out build-paper/p16
+python3 -m evaluation.fringe_lines --plugin "$LGCR_PLUGIN" --label current \
+    --out build-paper/lines --compact --no-charts
+python3 -m evaluation.fringe_ablation --out build-paper/ablation
+meson test -C build-paper downsample temporal
+```
+
+The evaluation scripts write fresh measurements under `build-paper/`.
+The final command checks the downsampling limits and runs the
+[temporal tests](../test/test_temporal.py) for motion and scene boundaries.
 
 ## References
 

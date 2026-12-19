@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <cmath>
 
-#ifdef __AVX2__
-#include <immintrin.h>
+#if LGCR_SIMD
+#define HWY_HEADER_ONLY
+#define HWY_COMPILE_ONLY_STATIC
+#include <hwy/highway.h>
 #endif
 
 namespace lgcr {
@@ -35,64 +37,67 @@ struct ScalarBackend {
     static float horizontalMax(Vec value) { return value; }
 };
 
-#ifdef __AVX2__
-struct AVX2Backend {
-    using Vec = __m256;
-    using Mask = __m256;
-    static constexpr int lanes = 8;
+#if LGCR_SIMD
+// One static Highway target per binary. Keep the same scalar tail and
+// boundary semantics for four-lane NEON and eight-lane AVX2.
+namespace hn = hwy::HWY_NAMESPACE;
+inline constexpr hn::CappedTag<float, 8> df;
+inline constexpr hn::CappedTag<double, 4> dd;
+inline constexpr hn::Rebind<int32_t, decltype(df)> di;
+inline constexpr hn::Rebind<float, decltype(dd)> dh;
+using FloatVec = hn::Vec<decltype(df)>;
+using DoubleVec = hn::Vec<decltype(dd)>;
+using IndexVec = hn::Vec<decltype(di)>;
+inline constexpr int kLanes = hn::MaxLanes(df);
+inline constexpr int kDoubles = hn::MaxLanes(dd);
+static_assert(kLanes == 4 || kLanes == 8);
+static_assert(kDoubles * 2 == kLanes);
 
-    static Vec load(const float *p) { return _mm256_loadu_ps(p); }
-    static void store(float *p, Vec value) { _mm256_storeu_ps(p, value); }
-    static Vec set1(float value) { return _mm256_set1_ps(value); }
-    static Vec zero() { return _mm256_setzero_ps(); }
-    static Vec add(Vec a, Vec b) { return _mm256_add_ps(a, b); }
-    static Vec sub(Vec a, Vec b) { return _mm256_sub_ps(a, b); }
-    static Vec mul(Vec a, Vec b) { return _mm256_mul_ps(a, b); }
-    static Vec fmadd(Vec a, Vec b, Vec c) { return _mm256_fmadd_ps(a, b, c); }
-    static Vec abs(Vec value) {
-        return _mm256_and_ps(value,
-            _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff)));
+inline FloatVec permute(FloatVec v, IndexVec indices) {
+    return hn::TableLookupLanes(v, hn::IndicesFromVec(df, indices));
+}
+
+struct HighwayBackend {
+    using Vec = FloatVec;
+    using Mask = hn::Mask<decltype(df)>;
+    static constexpr int lanes = kLanes;
+
+    static Vec load(const float *p) { return hn::LoadU(df, p); }
+    static void store(float *p, Vec value) { hn::StoreU(value, df, p); }
+    static Vec set1(float value) { return hn::Set(df, value); }
+    static Vec zero() { return hn::Zero(df); }
+    static Vec add(Vec a, Vec b) { return hn::Add(a, b); }
+    static Vec sub(Vec a, Vec b) { return hn::Sub(a, b); }
+    static Vec mul(Vec a, Vec b) { return hn::Mul(a, b); }
+    static Vec fmadd(Vec a, Vec b, Vec c) { return hn::MulAdd(a, b, c); }
+    static Vec abs(Vec v) { return hn::Abs(v); }
+    static Vec min(Vec a, Vec b) { return hn::Min(a, b); }
+    static Vec max(Vec a, Vec b) { return hn::Max(a, b); }
+    static Vec sqrt(Vec a) { return hn::Sqrt(a); }
+    static Vec rcp(Vec x) {
+        Vec r = hn::ApproximateReciprocal(x);
+        r = hn::Mul(r, hn::NegMulAdd(x, r, set1(2)));
+#if HWY_ARCH_ARM
+        // NEON starts with fewer significant bits than x86.
+        r = hn::Mul(r, hn::NegMulAdd(x, r, set1(2)));
+#endif
+        return r;
     }
-    static Vec min(Vec a, Vec b) { return _mm256_min_ps(a, b); }
-    static Vec max(Vec a, Vec b) { return _mm256_max_ps(a, b); }
-    static Vec sqrt(Vec value) { return _mm256_sqrt_ps(value); }
-    static Vec rcp(Vec value) {
-        const Vec estimate = _mm256_rcp_ps(value);
-        return _mm256_mul_ps(estimate,
-            _mm256_fnmadd_ps(value, estimate, _mm256_set1_ps(2.0f)));
+    static Mask greater(Vec a, Vec b) { return hn::Gt(a, b); }
+    static Vec select(Mask mask, Vec yes, Vec no) { return hn::IfThenElse(mask, yes, no); }
+    static float horizontalSum(Vec v) {
+        // Keep the original pairwise reduction order before quantizing to 16 bits.
+        const auto s = hn::Add(hn::LowerHalf(dh, v), hn::UpperHalf(dh, v));
+        float p[kDoubles];
+        hn::StoreU(s, dh, p);
+        if constexpr (kDoubles == 4) return (p[0] + p[1]) + (p[2] + p[3]);
+        return p[0] + p[1];
     }
-    static Mask greater(Vec a, Vec b) {
-        return _mm256_cmp_ps(a, b, _CMP_GT_OQ);
-    }
-    static Vec select(Mask mask, Vec yes, Vec no) {
-        return _mm256_blendv_ps(no, yes, mask);
-    }
-    static float horizontalSum(Vec value) {
-        const __m128 low = _mm256_castps256_ps128(value);
-        const __m128 high = _mm256_extractf128_ps(value, 1);
-        __m128 sum = _mm_add_ps(low, high);
-        sum = _mm_hadd_ps(sum, sum);
-        sum = _mm_hadd_ps(sum, sum);
-        return _mm_cvtss_f32(sum);
-    }
-    static float horizontalMin(Vec value) {
-        __m128 reduced = _mm_min_ps(_mm256_castps256_ps128(value),
-                                   _mm256_extractf128_ps(value, 1));
-        reduced = _mm_min_ps(reduced, _mm_movehl_ps(reduced, reduced));
-        reduced = _mm_min_ss(reduced, _mm_shuffle_ps(reduced, reduced, 1));
-        return _mm_cvtss_f32(reduced);
-    }
-    static float horizontalMax(Vec value) {
-        __m128 reduced = _mm_max_ps(_mm256_castps256_ps128(value),
-                                   _mm256_extractf128_ps(value, 1));
-        reduced = _mm_max_ps(reduced, _mm_movehl_ps(reduced, reduced));
-        reduced = _mm_max_ss(reduced, _mm_shuffle_ps(reduced, reduced, 1));
-        return _mm_cvtss_f32(reduced);
-    }
+    static float horizontalMin(Vec v) { return hn::ReduceMin(df, v); }
+    static float horizontalMax(Vec v) { return hn::ReduceMax(df, v); }
 };
-using NativeBackend = AVX2Backend;
+using NativeBackend = HighwayBackend;
 #else
 using NativeBackend = ScalarBackend;
 #endif
-
 } // namespace lgcr

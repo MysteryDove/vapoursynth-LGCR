@@ -1,4 +1,6 @@
 #include "lgcr.h"
+#include "half_rate.h"
+#include "tensor_simd.h"
 
 namespace lgcr {
 
@@ -60,18 +62,24 @@ void sobelRow(const Plane &src, int y, float *gx, float *gy) {
     sobelPixel(src, src.w - 1, y, gx[src.w - 1], gy[src.w - 1]);
 }
 
-template <class Backend>
-void sobelTensor3x3(const Plane &src, Plane &jxx, Plane &jxy, Plane &jyy,
-                    PipelineMetrics *metrics, uint8_t *trustSeed,
-                    float trustThreshold) {
+template <class Backend, bool SeedOnly = false>
+void sobelTensor3x3(const Plane &src, GuideMaps &maps, TensorRows &rows,
+                    PipelineMetrics *metrics, uint8_t *trustSeed, float trustThreshold,
+                    int first = 0, int skip = 0) {
+    Plane &jxx = maps.jxx, &jxy = maps.jxy, &jyy = maps.jyy;
     const int w = src.w, h = src.h;
-    std::array<std::vector<float>, 3> gxRows, gyRows;
-    std::array<int, 3> rowIds{{-1, -1, -1}};
-    for (int slot = 0; slot < 3; ++slot) {
-        gxRows[slot].resize(w);
-        gyRows[slot].resize(w);
+    auto &gxRows = rows.gxRows, &gyRows = rows.gyRows;
+    auto &rowIds = rows.rowIds;
+    auto &verticalXX = rows.verticalXX, &verticalXY = rows.verticalXY, &verticalYY = rows.verticalYY;
+    if (verticalXX.size() < size_t(w)) {
+        for (int slot = 0; slot < 3; ++slot) {
+            gxRows[slot].resize(w);
+            gyRows[slot].resize(w);
+        }
+        verticalXX.resize(w);
+        if constexpr (!SeedOnly) verticalXY.resize(w);
+        verticalYY.resize(w);
     }
-    std::vector<float> verticalXX(w), verticalXY(w), verticalYY(w);
     const auto scale = Backend::set1(1.0f / 9.0f);
 
     auto ensureSobelRow = [&](int sourceY) {
@@ -84,7 +92,8 @@ void sobelTensor3x3(const Plane &src, Plane &jxx, Plane &jxy, Plane &jyy,
         return slot;
     };
 
-    for (int y = 0; y < h; ++y) {
+    const int end = SeedOnly ? h : std::min(h, first + jxx.h);
+    for (int y = first + skip; y < end; ++y) {
         const int slot0 = ensureSobelRow(std::max(0, y - 1));
         const int slot1 = ensureSobelRow(y);
         const int slot2 = ensureSobelRow(std::min(h - 1, y + 1));
@@ -92,7 +101,8 @@ void sobelTensor3x3(const Plane &src, Plane &jxx, Plane &jxy, Plane &jyy,
         const float *gx2 = gxRows[slot2].data();
         const float *gy0 = gyRows[slot0].data(), *gy1 = gyRows[slot1].data();
         const float *gy2 = gyRows[slot2].data();
-        const auto tensorStart = std::chrono::steady_clock::now();
+        const auto tensorStart = metrics ? std::chrono::steady_clock::now()
+                                         : std::chrono::steady_clock::time_point{};
 
         int x = 0;
         for (; x + Backend::lanes <= w; x += Backend::lanes) {
@@ -106,7 +116,7 @@ void sobelTensor3x3(const Plane &src, Plane &jxx, Plane &jxy, Plane &jyy,
                 Backend::add(Backend::add(Backend::mul(ax0, ax0),
                                           Backend::mul(ax1, ax1)),
                              Backend::mul(ax2, ax2)));
-            Backend::store(verticalXY.data() + x,
+            if constexpr (!SeedOnly) Backend::store(verticalXY.data() + x,
                 Backend::add(Backend::add(Backend::mul(ax0, ay0),
                                           Backend::mul(ax1, ay1)),
                              Backend::mul(ax2, ay2)));
@@ -117,14 +127,15 @@ void sobelTensor3x3(const Plane &src, Plane &jxx, Plane &jxy, Plane &jyy,
         }
         for (; x < w; ++x) {
             verticalXX[x] = gx0[x] * gx0[x] + gx1[x] * gx1[x] + gx2[x] * gx2[x];
-            verticalXY[x] = gx0[x] * gy0[x] + gx1[x] * gy1[x] + gx2[x] * gy2[x];
+            if constexpr (!SeedOnly) verticalXY[x] = gx0[x] * gy0[x] + gx1[x] * gy1[x] + gx2[x] * gy2[x];
             verticalYY[x] = gy0[x] * gy0[x] + gy1[x] * gy1[x] + gy2[x] * gy2[x];
         }
 
-        float *outXX = jxx.row(y), *outXY = jxy.row(y), *outYY = jyy.row(y);
+        const int row = SeedOnly ? 0 : y - first;
+        float *outXX = jxx.row(row), *outXY = SeedOnly ? nullptr : jxy.row(row), *outYY = jyy.row(row);
         const int rightOfFirst = std::min(1, w - 1);
         outXX[0] = (2.0f * verticalXX[0] + verticalXX[rightOfFirst]) / 9.0f;
-        outXY[0] = (2.0f * verticalXY[0] + verticalXY[rightOfFirst]) / 9.0f;
+        if constexpr (!SeedOnly) outXY[0] = (2.0f * verticalXY[0] + verticalXY[rightOfFirst]) / 9.0f;
         outYY[0] = (2.0f * verticalYY[0] + verticalYY[rightOfFirst]) / 9.0f;
 
         x = 1;
@@ -133,7 +144,7 @@ void sobelTensor3x3(const Plane &src, Plane &jxx, Plane &jxy, Plane &jyy,
                 Backend::add(Backend::add(Backend::load(verticalXX.data() + x - 1),
                                           Backend::load(verticalXX.data() + x)),
                              Backend::load(verticalXX.data() + x + 1))));
-            Backend::store(outXY + x, Backend::mul(scale,
+            if constexpr (!SeedOnly) Backend::store(outXY + x, Backend::mul(scale,
                 Backend::add(Backend::add(Backend::load(verticalXY.data() + x - 1),
                                           Backend::load(verticalXY.data() + x)),
                              Backend::load(verticalXY.data() + x + 1))));
@@ -144,12 +155,12 @@ void sobelTensor3x3(const Plane &src, Plane &jxx, Plane &jxy, Plane &jyy,
         }
         for (; x + 1 < w; ++x) {
             outXX[x] = (verticalXX[x - 1] + verticalXX[x] + verticalXX[x + 1]) / 9.0f;
-            outXY[x] = (verticalXY[x - 1] + verticalXY[x] + verticalXY[x + 1]) / 9.0f;
+            if constexpr (!SeedOnly) outXY[x] = (verticalXY[x - 1] + verticalXY[x] + verticalXY[x + 1]) / 9.0f;
             outYY[x] = (verticalYY[x - 1] + verticalYY[x] + verticalYY[x + 1]) / 9.0f;
         }
         if (w > 1) {
             outXX[w - 1] = (verticalXX[w - 2] + 2.0f * verticalXX[w - 1]) / 9.0f;
-            outXY[w - 1] = (verticalXY[w - 2] + 2.0f * verticalXY[w - 1]) / 9.0f;
+            if constexpr (!SeedOnly) outXY[w - 1] = (verticalXY[w - 2] + 2.0f * verticalXY[w - 1]) / 9.0f;
             outYY[w - 1] = (verticalYY[w - 2] + 2.0f * verticalYY[w - 1]) / 9.0f;
         }
         if (metrics) {
@@ -209,17 +220,15 @@ BilinAxis buildBilinAxis(const std::vector<float> &pos, int srcN) {
 
     // Discover the actual two-phase mapping after clamping. This covers all
     // siting modes and avoids assuming a particular centered phase. Only a
-    // contiguous AVX2-safe interior is described; borders retain scalar rules.
+    // contiguous SIMD-safe interior is described; borders retain scalar rules.
+    constexpr int block = std::max(4, NativeBackend::lanes);
     auto is2xBlock = [&](int begin) {
-        if (begin < 0 || begin + 8 > a.n)
-            return false;
+        if (begin < 0 || begin + block > a.n) return false;
         const int base = a.i0[begin];
-        if (base < 0 || base + 7 >= srcN)
-            return false;
-        for (int lane = 0; lane < 8; ++lane) {
+        if (base < 0 || base + block - 1 >= srcN) return false;
+        for (int lane = 0; lane < block; ++lane) {
             const int relative = a.i0[begin + lane] - base;
-            if (relative < 0 || relative + 1 > 7)
-                return false;
+            if (relative < 0 || relative + 1 > block - 1) return false;
             if (lane >= 2 &&
                 (a.i0[begin + lane] != a.i0[begin + lane - 2] + 1 ||
                  std::fabs(a.f[begin + lane] - a.f[begin + lane - 2]) > 1e-3f))
@@ -228,12 +237,12 @@ BilinAxis buildBilinAxis(const std::vector<float> &pos, int srcN) {
         return true;
     };
     int bestBegin = 0, bestEnd = 0;
-    for (int begin = 0; begin + 8 <= a.n; ++begin) {
+    for (int begin = 0; begin + block <= a.n; ++begin) {
         if (!is2xBlock(begin))
             continue;
         int end = begin;
         while (is2xBlock(end))
-            end += 8;
+            end += block;
         if (end - begin > bestEnd - bestBegin) {
             bestBegin = begin;
             bestEnd = end;
@@ -249,28 +258,86 @@ BilinAxis buildBilinAxis(const std::vector<float> &pos, int srcN) {
 }
 
 
+int TensorRows::prepare(const Plane &src, GuideMaps &band, int y, PipelineMetrics *metrics,
+                        const SparseWorkset *workset) {
+    // y is the clamped top interpolation index, including on the last
+    // output row. Keep its successor even when the vertical fraction is zero.
+    const int next = std::min(y + 1, src.h - 1);
+    if (first >= 0 && y >= first && next < first + band.jxx.h)
+        return first;
+    // Dense bands share the last row for bilinear interpolation. Sparse
+    // bands can cover different columns, so recompute the overlap.
+    const bool sparse = workset && !workset->outputDenseFallback();
+    const bool overlap = !sparse && first >= 0 && y == first + band.jxx.h - 1;
+    for (Plane *p : {&band.jxx, &band.jxy, &band.jyy}) {
+        if (first < 0) p->resizeDiscard(src.w, std::min(9, src.h));
+        if (overlap) std::copy_n(p->row(p->h - 1), src.w, p->row(0));
+    }
+    first = y;
+    if (!sparse) {
+        sobelTensor3x3<NativeBackend>(src, band, *this, metrics, nullptr, 0.f, first, overlap ? 1 : 0);
+        return first;
+    }
+
+    // Mark all columns touched by this band. A sparse run gets the
+    // Sobel/tensor halo and padding for one masked SIMD tail. Align the
+    // left edge so the original row's SIMD/scalar boundary is unchanged.
+    constexpr int block = 64, pad = std::max(3, NativeBackend::lanes);
+    const int count = (src.w + block - 1) / block;
+    std::vector<uint8_t> occupied(count);
+    const int end = std::min(src.h, y + band.jxx.h);
+    for (size_t i = workset->outputRowOffsets[y]; i < workset->outputRowOffsets[end]; ++i) {
+        const auto span = workset->outputSpans[i];
+        std::fill(occupied.begin() + span.begin / block,
+                  occupied.begin() + (span.end + block - 1) / block, uint8_t(1));
+    }
+    for (int i = 0; i < count; ++i) {
+        if (!occupied[i]) continue;
+        const int left = std::max(0, i * block - pad);
+        while (i + 1 < count && occupied[i + 1]) ++i;
+        const int width = std::min(src.w, (i + 1) * block + 2 * pad) - left;
+        auto view = [&](Plane &p) { return Plane::writableView(p.row(0) + left, width, p.h, p.stride); };
+        GuideMaps tile;
+        tile.jxx = view(band.jxx);
+        tile.jxy = view(band.jxy);
+        tile.jyy = view(band.jyy);
+        const auto source = Plane::readOnlyView(src.row(0) + left, width, src.h, src.stride);
+        rowIds.fill(-1);
+        sobelTensor3x3<NativeBackend>(source, tile, *this, metrics, nullptr, 0.f, first);
+    }
+    return first;
+}
+
 GuideMaps buildGuideMaps(const Plane &structY, const Plane &lcY, int cw, int ch,
                          double rw, double rh, double shiftX, double shiftY,
                          PipelineMetrics *metrics, double trustSigma,
-                         FrameScratchAllocator *scratch) {
-    const Plane &y = structY; // structure tensor / db built in OUTPUT space
+                         FrameScratchAllocator *scratch, bool area, bool deferTensor, bool reuseDetail) {
+    const Plane &y = structY; // The tensor follows the supplied luma grid.
     GuideMaps m;
-    m.jxx = scratchPlane(scratch, y.w, y.h);
-    m.jxy = scratchPlane(scratch, y.w, y.h);
-    m.jyy = scratchPlane(scratch, y.w, y.h);
-
-    // The fused implementation retains only three Sobel rows. Float storage
-    // points and the clamped border calculation match the former two-pass path.
+    TensorRows rows;
     if (trustSigma >= 0.0)
         m.trustSeed.resize(size_t(y.w) * y.h);
-    sobelTensor3x3<NativeBackend>(
-        y, m.jxx, m.jxy, m.jyy, metrics,
-        m.trustSeed.empty() ? nullptr : m.trustSeed.data(),
-        float(trustSigma * trustSigma));
+    const float threshold = float(trustSigma * trustSigma);
+    if (deferTensor) {
+        // Only the trace is needed to determine the sparse workset.
+        if (!m.trustSeed.empty()) {
+            GuideMaps trace;
+            trace.jxx.resizeDiscard(y.w, 1);
+            trace.jyy.resizeDiscard(y.w, 1);
+            sobelTensor3x3<NativeBackend, true>(y, trace, rows, metrics, m.trustSeed.data(), threshold);
+        }
+    } else {
+        m.jxx = scratchPlane(scratch, y.w, y.h);
+        m.jxy = scratchPlane(scratch, y.w, y.h);
+        m.jyy = scratchPlane(scratch, y.w, y.h);
+        sobelTensor3x3<NativeBackend>(y, m, rows, metrics, m.trustSeed.empty() ? nullptr : m.trustSeed.data(),
+                                     threshold);
+    }
 
     {
         ScopedCpuTimer timer(metrics, CpuProfileSlot::GuideLcMap);
-        m.lc = buildLcMap(lcY, cw, ch, rw, rh, shiftX, shiftY, scratch);
+        m.lc = area ? areaGuide(lcY, cw, ch, shiftX, shiftY, scratch, reuseDetail)
+                    : buildLcMap(lcY, cw, ch, rw, rh, shiftX, shiftY, scratch);
     }
     return m;
 }
@@ -292,57 +359,57 @@ std::vector<uint8_t> buildTrustMask(const GuideMaps &gm, int outW, int outH,
                 if (gm.jxx.at(x, y) + gm.jyy.at(x, y) > eth)
                     mask[size_t(y) * outW + x] = 1;
     }
-    // Separable binary dilation with a rolling population count: O(pixels)
-    // regardless of support radius.
+    return dilateTrustMask(std::move(mask), outW, outH, dilateRadius, metrics);
+}
+
+std::vector<uint8_t> dilateTrustMask(std::vector<uint8_t> mask, int outW, int outH,
+                                     int dilateRadius, PipelineMetrics *metrics) {
+    assert(mask.size() == size_t(outW) * outH);
+    if (dilateRadius <= 0 || outW <= 0 || outH <= 0) return mask;
     ScopedCpuTimer dilateTimer(metrics, CpuProfileSlot::TrustDilate);
-    std::vector<uint8_t> tmp(size_t(outW) * outH, 0);
-    const int r = dilateRadius;
-    for (int y = 0; y < outH; ++y) {
-        const uint8_t *source = mask.data() + size_t(y) * outW;
-        uint8_t *target = tmp.data() + size_t(y) * outW;
-        int active = 0;
-        for (int x = 0; x <= std::min(outW - 1, r); ++x)
-            active += source[x] != 0;
-        for (int x = 0; x < outW; ++x) {
-            target[x] = active != 0;
-            const int remove = x - r;
-            const int add = x + r + 1;
-            if (remove >= 0)
-                active -= source[remove] != 0;
-            if (add < outW)
-                active += source[add] != 0;
+    // Each expanded horizontal run renews a column for 2r+1 rows.
+    // Delay output by r rows so we can overwrite the seed in place.
+    // Only the current horizontal row and the lifetimes are needed.
+    const int r = std::min(dilateRadius, outH - 1);
+    const int radiusX = std::min(dilateRadius, outW - 1);
+    std::vector<uint8_t> expanded(outW);
+    auto dilate = [&](auto span) {
+        using Count = decltype(span);
+        std::vector<Count> remaining(outW, 0);
+        for (int64_t y = 0; y < int64_t(outH) + r; ++y) {
+            std::fill(expanded.begin(), expanded.end(), uint8_t(0));
+            if (y < outH) {
+                const uint8_t *source = mask.data() + size_t(y) * outW;
+                const auto *end = source + outW;
+                for (auto *p = source; p < end; ) {
+                    auto *start = static_cast<const uint8_t *>(std::memchr(p, 1, end - p));
+                    if (!start) break;
+                    p = static_cast<const uint8_t *>(std::memchr(start, 0, end - start));
+                    if (!p) p = end;
+                    const int left = std::max(0, int(start - source) - radiusX);
+                    const int right = outW - std::max(0, int(end - p) - radiusX);
+                    std::memset(expanded.data() + left, 1, right - left);
+                }
+            }
+            for (int x = 0; x < outW; ++x)
+                remaining[x] = expanded[x] ? span : Count(std::max(Count(1), remaining[x]) - 1);
+            if (y >= r) {
+                auto *target = mask.data() + size_t(y - r) * outW;
+                for (int x = 0; x < outW; ++x)
+                    target[x] = remaining[x] != 0;
+            }
         }
-    }
-    std::vector<int> columnCounts(outW, 0);
-    for (int y = 0; y <= std::min(outH - 1, r); ++y) {
-        const uint8_t *row = tmp.data() + size_t(y) * outW;
-        for (int x = 0; x < outW; ++x)
-            columnCounts[x] += row[x] != 0;
-    }
-    for (int y = 0; y < outH; ++y) {
-        uint8_t *target = mask.data() + size_t(y) * outW;
-        for (int x = 0; x < outW; ++x)
-            target[x] = columnCounts[x] != 0;
-        const int remove = y - r;
-        const int add = y + r + 1;
-        const uint8_t *removeRow = remove >= 0
-            ? tmp.data() + size_t(remove) * outW : nullptr;
-        const uint8_t *addRow = add < outH
-            ? tmp.data() + size_t(add) * outW : nullptr;
-        for (int x = 0; x < outW; ++x) {
-            if (removeRow)
-                columnCounts[x] -= removeRow[x] != 0;
-            if (addRow)
-                columnCounts[x] += addRow[x] != 0;
-        }
-    }
+    };
+    const uint32_t span = uint32_t(r) * 2 + 1;
+    if (span <= 255) dilate(uint8_t(span));
+    else dilate(span);
     return mask;
 }
 
 SparseWorkset buildSparseWorkset(std::vector<uint8_t> mask, int maskWidth,
                                  int maskHeight, int outputWidth, int outputHeight,
                                  const ChromaAxis &ax, const ChromaAxis &ay,
-                                 int chromaWidth, int chromaHeight) {
+                                 int chromaWidth, int chromaHeight, bool indices) {
     SparseWorkset workset;
     workset.maskWidth = maskWidth;
     workset.maskHeight = maskHeight;
@@ -366,6 +433,19 @@ SparseWorkset buildSparseWorkset(std::vector<uint8_t> mask, int maskWidth,
                                    int(int64_t(y) * maskHeight / outputHeight));
         const uint8_t *maskRow = workset.mask.data() + size_t(maskY) * maskWidth;
         int x = 0;
+        if (!indices && maskWidth == outputWidth && maskHeight == outputHeight) {
+            // Detail transfer uses spans only. Avoid a uint32 per active pixel.
+            while (x < outputWidth) {
+                auto *p = static_cast<const uint8_t *>(std::memchr(maskRow + x, 1, outputWidth - x));
+                if (!p) break;
+                const int begin = int(p - maskRow);
+                auto *q = static_cast<const uint8_t *>(std::memchr(p, 0, outputWidth - begin));
+                x = q ? int(q - maskRow) : outputWidth;
+                workset.outputSpans.push_back({begin, x});
+                workset.activeOutputPixels += x - begin;
+            }
+            continue;
+        }
         while (x < outputWidth) {
             while (x < outputWidth && maskRow[maskX[x]] == 0)
                 ++x;
@@ -380,7 +460,7 @@ SparseWorkset buildSparseWorkset(std::vector<uint8_t> mask, int maskWidth,
     }
     workset.outputRowOffsets[outputHeight] = workset.outputSpans.size();
     workset.outputIndexRowOffsets[outputHeight] = workset.outputIndices.size();
-    workset.activeOutputPixels = workset.outputIndices.size();
+    workset.activeOutputPixels += workset.outputIndices.size();
 
     workset.chromaMask.assign(size_t(chromaWidth) * chromaHeight, 0);
     for (int y = 0; y < outputHeight; ++y) {
@@ -391,6 +471,14 @@ SparseWorkset buildSparseWorkset(std::vector<uint8_t> mask, int maskWidth,
         for (size_t spanIndex = workset.outputRowOffsets[y];
              spanIndex < workset.outputRowOffsets[y + 1]; ++spanIndex) {
             const SparseSpan span = workset.outputSpans[spanIndex];
+            if (!indices && maskWidth == outputWidth && maskHeight == outputHeight) {
+                // At equal luma size, successive bilinear footprints overlap.
+                const int first = ax.chromaBilin.i0[span.begin];
+                const int last = std::min(chromaWidth, ax.chromaBilin.i0[span.end - 1] + 2);
+                std::memset(active0 + first, 1, last - first);
+                std::memset(active1 + first, 1, last - first);
+                continue;
+            }
             for (int x = span.begin; x < span.end; ++x) {
                 const int cx0 = ax.chromaBilin.i0[x];
                 const int cx1 = std::min(cx0 + 1, chromaWidth - 1);
@@ -421,7 +509,84 @@ SparseWorkset buildSparseWorkset(std::vector<uint8_t> mask, int maskWidth,
     return workset;
 }
 
-// Footprint-averaged luma at each chroma sample (used per-frame by TRecon).
+WeightTable areaWeights(int sourceSize, int targetSize, double shift) {
+    // Legal Recon ratios are 1 and 2. Integer-phase 2x uses [1,2,1]/4,
+    // half phase uses [1,1]/2. Never move the center to fit the border.
+    const double scale = double(sourceSize) / targetSize;
+    WeightTable table;
+    table.n = targetSize;
+    table.sup = sourceSize == targetSize ? 1 : (shift == 0.0 ? 2 : 3);
+    table.start.resize(targetSize);
+    table.w.resize(size_t(targetSize) * table.sup);
+    for (int i = 0; i < targetSize; ++i) {
+        const double center = (i + 0.5) * scale - 0.5 + shift;
+        const int start = int(std::ceil(center - 0.5 * scale));
+        table.start[i] = start;
+        float *w = table.w.data() + size_t(i) * table.sup;
+        float total = 0;
+        for (int j = 0; j < table.sup; ++j) {
+            const int x = start + j;
+            w[j] = (x < 0 || x >= sourceSize) ? 0.0f :
+                float(std::clamp((scale + 1) * 0.5 - std::abs(x - center), 0.0, 1.0));
+            total += w[j];
+        }
+        for (int j = 0; j < table.sup; ++j)
+            w[j] /= total;
+    }
+    return table;
+}
+
+Plane areaGuide(const Plane &source, int cw, int ch, double sx, double sy,
+                FrameScratchAllocator *scratch, bool reuseDetail) {
+    // Same-size 4:2:0 will need a full-size detail buffer later. Keep its
+    // capacity when using just the first half for this horizontal pass.
+    const bool shared = reuseDetail && scratch && source.w == 2LL * cw && source.h == 2LL * ch;
+    Plane tmp = scratchPlane(scratch, shared ? source.w : cw, source.h);
+    if (shared) tmp.resizeDiscard(cw, source.h);
+    Plane result = scratchPlane(scratch, cw, ch);
+    const auto tx = areaWeights(source.w, cw, sx);
+#if LGCR_SIMD
+    // For a 2:1 horizontal box all interior phases repeat. Work across
+    // independent outputs in double precision, matching the scalar tap order.
+    if (source.w == 2 * cw && (sx == 0 || sx == -.5 || sx == .5)) {
+        const bool centered = sx == 0;
+        const auto half = hn::Set(dd, .5);
+        const auto quarter = hn::Set(dd, .25);
+        for (int y = 0; y < source.h; ++y) {
+            const float *src = source.row(y);
+            float *dst = tmp.row(y);
+            auto scalar = [&](int x) {
+                double sum = 0;
+                for (int k = 0; k < tx.sup; ++k)
+                    sum += double(tx.w[size_t(x)*tx.sup+k]) * source.at(tx.start[x]+k,y);
+                dst[x] = float(sum);
+            };
+            int x = 0;
+            if (tx.start[0] < 0) scalar(x++);
+            for (; x + kDoubles <= cw && tx.start[x] + 2*kDoubles + (centered ? 0 : 2) <= source.w;
+                 x += kDoubles) {
+                const float *p = src + tx.start[x];
+                auto a = hn::Zero(dh), b = hn::Zero(dh);
+                hn::LoadInterleaved2(dh, p, a, b);
+                auto sum = hn::Mul(hn::PromoteTo(dd, a), centered ? half : quarter);
+                sum = hn::MulAdd(hn::PromoteTo(dd, b), half, sum);
+                if (!centered) {
+                    auto c = hn::Zero(dh), unused = hn::Zero(dh);
+                    hn::LoadInterleaved2(dh, p+2, c, unused);
+                    sum = hn::MulAdd(hn::PromoteTo(dd, c), quarter, sum);
+                }
+                hn::StoreU(hn::DemoteTo(dh, sum), dh, dst+x);
+            }
+            for (; x < cw; ++x) scalar(x);
+        }
+    } else
+#endif
+        resampleH(source, tmp, tx);
+    resampleV(tmp, result, areaWeights(source.h, ch, sy));
+    return result;
+}
+
+// Legacy half-open footprint, retained for reproducibility.
 Plane buildLcMap(const Plane &lcY, int cw, int ch, double rw, double rh,
                  double shiftX, double shiftY,
                  FrameScratchAllocator *scratch) {
@@ -449,16 +614,16 @@ Plane buildLcMap(const Plane &lcY, int cw, int ch, double rw, double rh,
     // Chroma-res luma level: average of the luma footprint of each chroma sample
     for (int cy = 0; cy < ch; ++cy) {
         int cx = 0;
-#ifdef __AVX2__
+#if LGCR_SIMD
         if (yEnd[cy] - yBegin[cy] == 2) {
             const float *row0 = lcY.row(yBegin[cy]);
             const float *row1 = lcY.row(yBegin[cy] + 1);
-            const __m256 quarter = _mm256_set1_ps(0.25f);
-            const __m256i order = _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7);
-            for (; cx + 8 <= cw; ) {
+            const FloatVec quarter = hn::Set(df, 0.25f);
+
+            for (; cx + kLanes <= cw;) {
                 const int base = xBegin[cx];
-                bool contiguousPairs = base >= 0 && base + 15 < lcY.w;
-                for (int lane = 0; lane < 8 && contiguousPairs; ++lane)
+                bool contiguousPairs = base >= 0 && base + 2 * kLanes <= lcY.w;
+                for (int lane = 0; lane < kLanes && contiguousPairs; ++lane)
                     contiguousPairs = xBegin[cx + lane] == base + 2 * lane &&
                                       xEnd[cx + lane] == base + 2 * lane + 2;
                 if (!contiguousPairs) {
@@ -472,15 +637,12 @@ Plane buildLcMap(const Plane &lcY, int cw, int ch, double rw, double rh,
                     ++cx;
                     continue;
                 }
-                const __m256 lo = _mm256_add_ps(
-                    _mm256_loadu_ps(row0 + base), _mm256_loadu_ps(row1 + base));
-                const __m256 hi = _mm256_add_ps(
-                    _mm256_loadu_ps(row0 + base + 8),
-                    _mm256_loadu_ps(row1 + base + 8));
-                const __m256 pairs = _mm256_permutevar8x32_ps(
-                    _mm256_hadd_ps(lo, hi), order);
-                _mm256_storeu_ps(lc.row(cy) + cx, _mm256_mul_ps(pairs, quarter));
-                cx += 8;
+                FloatVec a, b, c, d;
+                hn::LoadInterleaved2(df, row0 + base, a, b);
+                hn::LoadInterleaved2(df, row1 + base, c, d);
+                const auto pairs = hn::Add(hn::Add(a, c), hn::Add(b, d));
+                hn::StoreU(hn::Mul(pairs, quarter), df, lc.row(cy) + cx);
+                cx += kLanes;
             }
         }
 #endif
@@ -516,7 +678,8 @@ std::array<Plane, 3> buildYcMaps(const LGCRData *owner, const Plane &Y, int cw, 
     std::array<Plane, 3> out;
     {
         ScopedCpuTimer timer(metrics, CpuProfileSlot::AffineCandidateBox);
-        out[0] = buildLcMap(Y, cw, ch, rw, rh, shiftX, shiftY);
+        out[0] = owner && owner->area ? areaGuide(Y, cw, ch, shiftX, shiftY, nullptr)
+                                      : buildLcMap(Y, cw, ch, rw, rh, shiftX, shiftY);
     }
 
     auto filtered = buildYcFilteredMaps(
@@ -556,6 +719,10 @@ static std::array<Plane, 2> buildYcFiltered420Pair(
     } cache0(cw, std::max(1, hx0->sup), scratch),
       cache1(cw, std::max(1, hx1->sup), scratch);
 
+#if LGCR_SIMD
+    const HalfRateRange bilinearRange(*hx0, Y.w, 0, cw);
+    const HalfRateRange bicubicRange(*hx1, Y.w, 0, cw);
+#endif
     auto horizontalRow = [&](const WeightTable &table, RowCache &cache,
                              int sourceY) -> const float * {
         sourceY = std::clamp(sourceY, 0, Y.h - 1);
@@ -564,18 +731,35 @@ static std::array<Plane, 2> buildYcFiltered420Pair(
             return cache.values.row(slot);
         const float *source = Y.row(sourceY);
         float *target = cache.values.row(slot);
+#if LGCR_SIMD
+        const auto &range = &table == hx0.get() ? bilinearRange : bicubicRange;
+#endif
         for (int x = 0; x < cw; ++x) {
+#if LGCR_SIMD
+            if (x == range.begin && x < range.end && (table.sup == 4 || table.sup == 8)) {
+                const auto *weights = table.w.data() + size_t(x) * table.sup;
+                const auto *start = source + table.start[x];
+                // For left siting, all even taps except the center vanish.
+                if (table.sup == 4 && weights[0] == 0)
+                    horizontalHalfRate<4, true>(start, target + x, range.end - x, weights);
+                else if (table.sup == 8 && weights[0] == 0 && weights[2] == 0 && weights[6] == 0)
+                    horizontalHalfRate<8, true>(start, target + x, range.end - x, weights);
+                else if (table.sup == 4) horizontalHalfRate<4>(start, target + x, range.end - x, weights);
+                else horizontalHalfRate<8>(start, target + x, range.end - x, weights);
+                x = range.end - 1;
+                continue;
+            }
+#endif
             const float *weights = table.w.data() + size_t(x) * table.sup;
             const int start = table.start[x];
             double value = 0.0;
             int tap = 0;
             if (start >= 0 && start + table.sup <= Y.w) {
-#ifdef __AVX2__
-                __m256 accumulated = _mm256_setzero_ps();
-                for (; tap + 8 <= table.sup; tap += 8)
-                    accumulated = _mm256_fmadd_ps(
-                        _mm256_loadu_ps(weights + tap),
-                        _mm256_loadu_ps(source + start + tap), accumulated);
+#if LGCR_SIMD
+                FloatVec accumulated = hn::Zero(df);
+                for (; tap + kLanes <= table.sup; tap += kLanes)
+                    accumulated = hn::MulAdd(hn::LoadU(df, weights + tap),
+                                             hn::LoadU(df, source + start + tap), accumulated);
                 value = NativeBackend::horizontalSum(accumulated);
 #endif
                 for (; tap < table.sup; ++tap)
@@ -602,20 +786,27 @@ static std::array<Plane, 2> buildYcFiltered420Pair(
 
         float *target0 = out[0].row(y), *target1 = out[1].row(y);
         int x = 0;
-#ifdef __AVX2__
-        for (; x + 8 <= cw; x += 8) {
-            __m256 value0 = _mm256_setzero_ps();
-            __m256 value1 = _mm256_setzero_ps();
+#if LGCR_SIMD
+        if (hy0->sup == 4 && hy1->sup == 8) {
+            for (; x + kLanes <= cw; x += kLanes) {
+                auto a = hn::Zero(df), b = a;
+                for (int tap = 0; tap < 4; ++tap)
+                    a = hn::MulAdd(hn::Set(df, weights0[tap]), hn::LoadU(df, rows0[tap] + x), a);
+                for (int tap = 0; tap < 8; ++tap)
+                    b = hn::MulAdd(hn::Set(df, weights1[tap]), hn::LoadU(df, rows1[tap] + x), b);
+                hn::StoreU(a, df, target0 + x);
+                hn::StoreU(b, df, target1 + x);
+            }
+        }
+        for (; x + kLanes <= cw; x += kLanes) {
+            FloatVec value0 = hn::Zero(df);
+            FloatVec value1 = hn::Zero(df);
             for (int tap = 0; tap < hy0->sup; ++tap)
-                value0 = _mm256_fmadd_ps(
-                    _mm256_set1_ps(weights0[tap]),
-                    _mm256_loadu_ps(rows0[tap] + x), value0);
+                value0 = hn::MulAdd(hn::Set(df, weights0[tap]), hn::LoadU(df, rows0[tap] + x), value0);
             for (int tap = 0; tap < hy1->sup; ++tap)
-                value1 = _mm256_fmadd_ps(
-                    _mm256_set1_ps(weights1[tap]),
-                    _mm256_loadu_ps(rows1[tap] + x), value1);
-            _mm256_storeu_ps(target0 + x, value0);
-            _mm256_storeu_ps(target1 + x, value1);
+                value1 = hn::MulAdd(hn::Set(df, weights1[tap]), hn::LoadU(df, rows1[tap] + x), value1);
+            hn::StoreU(value0, df, target0 + x);
+            hn::StoreU(value1, df, target1 + x);
         }
 #endif
         for (; x < cw; ++x) {
@@ -637,18 +828,8 @@ std::array<Plane, 2> buildYcFilteredMaps(
     FrameScratchAllocator *scratch) {
     if (Y.w == 2 * cw && Y.h == 2 * ch &&
         std::fabs(rw - 2.0) < 1e-12 && std::fabs(rh - 2.0) < 1e-12) {
-        const auto start = std::chrono::steady_clock::now();
-        auto out = buildYcFiltered420Pair(
-            owner, Y, cw, ch, shiftX, shiftY, scratch);
-        if (metrics) {
-            const uint64_t elapsed = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - start).count());
-            metrics->add(CpuProfileSlot::AffineCandidateBilinear, elapsed / 2);
-            metrics->add(CpuProfileSlot::AffineCandidateBicubic,
-                         elapsed - elapsed / 2);
-        }
-        return out;
+        ScopedCpuTimer timer(metrics, CpuProfileSlot::AffineCandidatePair);
+        return buildYcFiltered420Pair(owner, Y, cw, ch, shiftX, shiftY, scratch);
     }
     std::array<Plane, 2> out;
 
@@ -701,74 +882,39 @@ std::array<Plane, 2> buildYcFilteredMaps(
 // information actually exists. Measured separation on the battery:
 // hard_v/d45/ramp ratio=1.00 dcent=0; hardL_softC ratio=1.8; misalign4
 // dcent=2.0.
-static std::vector<uint8_t> dilateMask(const uint8_t *source, int stride,
-                                       int width, int height, int radius) {
-    std::vector<uint8_t> horizontal(size_t(width) * height, 0);
-    std::vector<uint8_t> result(size_t(width) * height, 0);
-    for (int y = 0; y < height; ++y) {
-        const uint8_t *row = source + size_t(y) * stride;
-        uint8_t *target = horizontal.data() + size_t(y) * width;
-        int count = 0;
-        for (int x = 0; x <= std::min(width - 1, radius); ++x)
-            count += row[x] != 0;
-        for (int x = 0; x < width; ++x) {
-            target[x] = count != 0;
-            if (x >= radius)
-                count -= row[x - radius] != 0;
-            if (x + radius + 1 < width)
-                count += row[x + radius + 1] != 0;
-        }
-    }
-    std::vector<int> counts(width, 0);
-    for (int y = 0; y <= std::min(height - 1, radius); ++y)
-        for (int x = 0; x < width; ++x)
-            counts[x] += horizontal[size_t(y) * width + x] != 0;
-    for (int y = 0; y < height; ++y) {
-        uint8_t *target = result.data() + size_t(y) * width;
-        for (int x = 0; x < width; ++x)
-            target[x] = counts[x] != 0;
-        if (y >= radius) {
-            const uint8_t *row = horizontal.data() + size_t(y - radius) * width;
-            for (int x = 0; x < width; ++x)
-                counts[x] -= row[x] != 0;
-        }
-        if (y + radius + 1 < height) {
-            const uint8_t *row = horizontal.data() + size_t(y + radius + 1) * width;
-            for (int x = 0; x < width; ++x)
-                counts[x] += row[x] != 0;
-        }
-    }
-    return result;
-}
 
 namespace {
 
 class SobelRowRing {
 public:
     static constexpr int halo = 4;
+    static constexpr int slots = 2 * halo + 1;
 
-    SobelRowRing(const Plane &source, bool dense,
-                 const std::vector<uint8_t> *active,
-                 FrameScratchAllocator *scratch)
-        : source_(source), dense_(dense), active_(active),
-          ringRows_(std::min(source.h, 2 * halo + 1)),
-          gx_(scratchPlane(scratch, source.w, ringRows_)),
-          gy_(scratchPlane(scratch, source.w, ringRows_)),
-          rowIds_(ringRows_, -1) {}
+    SobelRowRing(const Plane &source, FrameScratchAllocator *scratch)
+        : source_(source),
+          gx_(scratchPlane(scratch, source.w, std::min(source.h, slots))),
+          gy_(scratchPlane(scratch, source.w, std::min(source.h, slots))),
+          rows_(source.h) {}
 
     void ensureHalo(int centerY) {
-        const int begin = std::max(0, centerY - halo);
-        const int end = std::min(source_.h - 1, centerY + halo);
-        for (int sourceY = begin; sourceY <= end; ++sourceY)
-            ensure(sourceY);
+        // Output rows arrive in ascending order, possibly skipping empty
+        // spans. Only compute rows not already covered by a previous halo.
+        const int begin = std::max(next_, centerY - halo);
+        const int end = std::min(source_.h, centerY + halo + 1);
+        for (int y = begin; y < end; ++y) {
+            const int slot = y % slots;
+            float *gx = gx_.row(slot), *gy = gy_.row(slot);
+            sobelRow<NativeBackend>(source_, y, gx, gy);
+            rows_[y] = {gx, gy};
+        }
+        next_ = end;
     }
 
-    const float *xRow(int sourceY) const {
-        return gx_.row(sourceY % ringRows_);
-    }
-    const float *yRow(int sourceY) const {
-        return gy_.row(sourceY % ringRows_);
-    }
+    const float *xRow(int sourceY) const { return rows_[sourceY].gx; }
+    const float *yRow(int sourceY) const { return rows_[sourceY].gy; }
+    const float *xData() const { return gx_.row(0); }
+    const float *yData() const { return gy_.row(0); }
+    int stride() const { return gx_.stride; }
     float xAt(int x, int y) const {
         x = std::clamp(x, 0, source_.w - 1);
         y = std::clamp(y, 0, source_.h - 1);
@@ -791,40 +937,148 @@ public:
     }
 
 private:
-    void ensure(int sourceY) {
-        const int slot = sourceY % ringRows_;
-        if (rowIds_[slot] == sourceY)
-            return;
-        float *gx = gx_.row(slot);
-        float *gy = gy_.row(slot);
-        if (dense_) {
-            sobelRow<NativeBackend>(source_, sourceY, gx, gy);
-        } else {
-            std::fill_n(gx, source_.w, 0.0f);
-            std::fill_n(gy, source_.w, 0.0f);
-            const uint8_t *activeRow =
-                active_->data() + size_t(sourceY) * source_.w;
-            int x = 0;
-            while (x < source_.w) {
-                while (x < source_.w && activeRow[x] == 0)
-                    ++x;
-                while (x < source_.w && activeRow[x] != 0) {
-                    sobelPixel(source_, x, sourceY, gx[x], gy[x]);
-                    ++x;
-                }
-            }
-        }
-        rowIds_[slot] = sourceY;
-    }
-
     const Plane &source_;
-    bool dense_;
-    const std::vector<uint8_t> *active_;
-    int ringRows_;
-    Plane gx_;
-    Plane gy_;
-    std::vector<int> rowIds_;
+    Plane gx_, gy_;
+    // Keep the two addresses together. Each of the seven profile samples
+    // can use a different pair of rows, so resolve the wrap once per row.
+    struct Row { const float *gx, *gy; };
+    std::vector<Row> rows_;
+    int next_ = 0;
 };
+
+#if LGCR_TENSOR_GATHER
+// Eight neighboring profiles have different normals, but all three
+// gradients share the same four addresses at each step. Use paired loads with
+// offsets into the nine-row ring, preserving the scalar projection order.
+static bool mutualBlock(const SobelRowRing &luma, const SobelRowRing &u,
+                        const SobelRowRing &v, int x, int y, float *dst, int remaining,
+                        const int32_t *rowOffsets) {
+    auto store = [&](FloatVec value) {
+        if (remaining >= kLanes) hn::StoreU(value, df, dst);
+        else hn::BlendedStore(value, hn::FirstN(df, size_t(remaining)), df, dst);
+    };
+    const auto zero = hn::Zero(df), one = hn::Set(df, 1.f);
+    auto xx = zero, xy = zero, yy = zero;
+    for (int j = y - 1; j <= y + 1; ++j) {
+        for (int i = x - 1; i <= x + 1; ++i) {
+            const auto gx = hn::LoadU(df, luma.xRow(j) + i);
+            const auto gy = hn::LoadU(df, luma.yRow(j) + i);
+            xx = hn::MulAdd(gx, gx, xx);
+            xy = hn::MulAdd(gx, gy, xy);
+            yy = hn::MulAdd(gy, gy, yy);
+        }
+    }
+    const auto flat = hn::Lt(hn::Add(xx, yy), hn::Set(df, 1e-10f));
+    if (hn::AllTrue(df, flat)) {
+        store(zero);
+        return true;
+    }
+    const auto normal = tensorNormalVec(xx, xy, yy);
+    const auto nx = normal.nx, ny = normal.ny;
+    // The four-pixel halo covers floor(p) and floor(p)+1 for each tap.
+    const auto limit = hn::Set(df, 1.001f);
+    if (!hn::AllTrue(df, hn::And(hn::Lt(hn::Abs(nx), limit), hn::Lt(hn::Abs(ny), limit))))
+        return false;
+
+    auto sumY = zero, sqY = zero, momY = zero;
+    auto sumC = zero, sqC = zero, momC = zero;
+    const auto ox = hn::Iota(df, float(x)), oy = hn::Set(df, float(y));
+    const auto step = hn::Set(di, 1);
+    auto accumulate = [&](FloatVec tap, FloatVec lumaValue, FloatVec a, FloatVec b)
+        __attribute__((always_inline)) {
+        const auto l = hn::Abs(lumaValue);
+        const auto c = hn::Sqrt(hn::MulAdd(a, a, hn::Mul(b, b)));
+        sumY = hn::Add(sumY, l);
+        sqY = hn::MulAdd(l, l, sqY);
+        momY = hn::MulAdd(tap, l, momY);
+        sumC = hn::Add(sumC, c);
+        sqC = hn::MulAdd(c, c, sqC);
+        momC = hn::MulAdd(tap, c, momC);
+    };
+    for (int k = -3; k <= 3; ++k) {
+        const auto tap = hn::Set(df, float(k));
+        if (k == 0) {
+            auto center = [&](const SobelRowRing &ring) {
+                return hn::MulAdd(hn::LoadU(df, ring.xRow(y) + x), nx,
+                                  hn::Mul(hn::LoadU(df, ring.yRow(y) + x), ny));
+            };
+            accumulate(tap, center(luma), center(u), center(v));
+            continue;
+        }
+        const auto px = hn::MulAdd(tap, nx, ox), py = hn::MulAdd(tap, ny, oy);
+        const auto ix = hn::Floor(px), iy = hn::Floor(py);
+        const auto fx = hn::Sub(px, ix), fy = hn::Sub(py, iy);
+        const auto sx = hn::ConvertTo(di, ix);
+        IndexVec top, bottom;
+        if constexpr (kLanes == 8) {
+            // |normal| < 1.001 makes floor(py) fall in [y-4, y+3].
+            // Both consecutive row indices are permutations of the same
+            // nine cyclic offsets. Their common halo was prepared once.
+            const auto row = hn::Sub(hn::ConvertTo(di, iy), hn::Set(di, y-4));
+            const auto indices = hn::IndicesFromVec(di, row);
+            top = hn::Add(hn::TableLookupLanes(hn::LoadU(di, rowOffsets), indices), sx);
+            bottom = hn::Add(hn::TableLookupLanes(hn::LoadU(di, rowOffsets+1), indices), sx);
+        } else {
+            constexpr int slots = SobelRowRing::slots;
+            const auto period = hn::Set(di, slots);
+            const auto origin = hn::Set(di, y - y % slots);
+            const auto stride = hn::Set(di, luma.stride());
+            auto slot = hn::Sub(hn::ConvertTo(di, iy), origin);
+            slot = hn::IfThenElse(hn::Lt(slot, hn::Zero(di)), hn::Add(slot, period), slot);
+            slot = hn::IfThenElse(hn::Lt(slot, period), slot, hn::Sub(slot, period));
+            const auto next = hn::IfThenElseZero(hn::Lt(hn::Add(slot, step), period), hn::Add(slot, step));
+            top = hn::Add(hn::Mul(slot, stride), sx);
+            bottom = hn::Add(hn::Mul(next, stride), sx);
+        }
+        // Complete the top six fields first, so only one row of
+        // nonnegative offsets is needed at any one time.
+        const hn::RebindToUnsigned<decltype(di)> du;
+        uint32_t offsets[kLanes];
+        auto line = [&](const SobelRowRing &ring, FloatVec &left, FloatVec &right)
+            __attribute__((always_inline)) {
+            auto project = [&](int i, FloatVec dx, FloatVec dy) __attribute__((always_inline)) {
+                const auto gx = loadTensorPairs(df, ring.xData(), offsets + i);
+                const auto gy = loadTensorPairs(df, ring.yData(), offsets + i);
+                return hn::MulAdd(gx, dx, hn::Mul(gy, dy));
+            };
+            const auto lo = project(0, hn::InterleaveLower(nx, nx), hn::InterleaveLower(ny, ny));
+            const auto hi = project(2, hn::InterleaveUpper(df, nx, nx), hn::InterleaveUpper(df, ny, ny));
+            left = tensorPairOrder(hn::ConcatEven(df, hi, lo));
+            right = tensorPairOrder(hn::ConcatOdd(df, hi, lo));
+        };
+        hn::StoreU(hn::BitCast(du, top), du, offsets);
+        FloatVec vy0, vy1, vu0, vu1, vv0, vv1;
+        line(luma, vy0, vy1);
+        line(u, vu0, vu1);
+        line(v, vv0, vv1);
+        hn::StoreU(hn::BitCast(du, bottom), du, offsets);
+        auto finish = [&](const SobelRowRing &ring, FloatVec a, FloatVec b)
+            __attribute__((always_inline)) {
+            FloatVec c, d;
+            line(ring, c, d);
+            return bilinearVec(a, b, c, d, fx, fy);
+        };
+        accumulate(tap, finish(luma, vy0, vy1), finish(u, vu0, vu1), finish(v, vv0, vv1));
+    }
+    const auto eps = hn::Set(df, 1e-9f);
+    const auto skip = hn::Or(flat, hn::Or(hn::Lt(sumY, eps), hn::Lt(sumC, eps)));
+    auto part = [&](FloatVec sum, FloatVec sq) {
+        return hn::Div(hn::Mul(sum, sum), hn::Add(sq, hn::Set(df, 1e-12f)));
+    };
+    const auto ratio = hn::Div(part(sumC, sqC), hn::Add(part(sumY, sqY), hn::Set(df, 1e-6f)));
+    const auto centerY = hn::Div(momY, hn::IfThenElse(skip, one, sumY));
+    const auto centerC = hn::Div(momC, hn::IfThenElse(skip, one, sumC));
+    const auto distance = hn::Abs(hn::Sub(centerY, centerC));
+    auto smooth = [&](FloatVec t) {
+        t = hn::Min(one, hn::Max(zero, t));
+        return hn::Mul(hn::Mul(t, t), hn::NegMulAdd(hn::Set(df, 2.f), t, hn::Set(df, 3.f)));
+    };
+    const auto tw = hn::Div(hn::Sub(hn::Set(df, 1.6f), ratio), hn::Set(df, .4f));
+    const auto tp = hn::Mul(hn::Sub(one, distance), hn::Set(df, 2.f));
+    store(hn::IfThenElse(skip, zero, hn::Mul(smooth(tw), smooth(tp))));
+    return true;
+}
+#endif
 
 } // namespace
 
@@ -837,15 +1091,12 @@ Plane buildMutualGate(const Plane &lc, const Plane &U, const Plane &V, double si
     const bool sharedWorkset = workset && workset->chromaWidth == w &&
         workset->chromaHeight == h && activeMask;
     const bool dense = !activeMask || (sharedWorkset && workset->chromaDenseFallback());
-    // A gate sample reaches three pixels along the edge normal and Sobel reaches
-    // one pixel farther. Keep only that four-pixel halo instead of six full
-    // gradient planes.
-    const std::vector<uint8_t> gradientMask = dense
-        ? std::vector<uint8_t>{}
-        : dilateMask(activeMask, activeStride, w, h, SobelRowRing::halo);
-    SobelRowRing lumaGradients(lc, dense, &gradientMask, scratch);
-    SobelRowRing uGradients(U, dense, &gradientMask, scratch);
-    SobelRowRing vGradients(V, dense, &gradientMask, scratch);
+    // Bilinear sampling at distance three may read the fourth gradient
+    // row. Compute complete SIMD rows in this halo even for sparse spans.
+    // This avoids building and scanning a separate dilated gradient mask.
+    SobelRowRing lumaGradients(lc, scratch);
+    SobelRowRing uGradients(U, scratch);
+    SobelRowRing vGradients(V, scratch);
 
     Plane gate = scratchPlane(scratch, w, h);
     if (activeMask && !dense)
@@ -910,6 +1161,9 @@ Plane buildMutualGate(const Plane &lc, const Plane &U, const Plane &V, double si
     uint64_t gradientNanoseconds = 0;
     uint64_t gateNanoseconds = 0;
     for (int y = 0; y < h; ++y) {
+        if (!dense && sharedWorkset &&
+            workset->chromaRowOffsets[y] == workset->chromaRowOffsets[y + 1])
+            continue;
         const auto gradientStart = metrics ? Clock::now() : Clock::time_point{};
         lumaGradients.ensureHalo(y);
         uGradients.ensureHalo(y);
@@ -920,20 +1174,34 @@ Plane buildMutualGate(const Plane &lc, const Plane &U, const Plane &V, double si
                     Clock::now() - gradientStart).count());
 
         const auto gateStart = metrics ? Clock::now() : Clock::time_point{};
+#if LGCR_TENSOR_GATHER
+        constexpr int halo = SobelRowRing::halo;
+        const bool canGather = y >= halo && y + halo < h && w <= (1 << 23) && h <= (1 << 23);
+        int32_t rowOffsets[SobelRowRing::slots];
+        if (canGather)
+            for (int i = 0; i < SobelRowRing::slots; ++i)
+                rowOffsets[i] = ((y - halo + i) % SobelRowRing::slots) * lumaGradients.stride();
+#endif
+        auto span = [&](int x, int end) {
+#if LGCR_TENSOR_GATHER
+            if (canGather) {
+                for (; x < std::min(halo, end); ++x) processPixel(x, y);
+                for (; x + 2 < end && x + kLanes <= w - halo; x += kLanes)
+                    if (!mutualBlock(lumaGradients, uGradients, vGradients, x, y,
+                                     gate.row(y) + x, end - x, rowOffsets))
+                        break;
+            }
+#endif
+            for (; x < end; ++x) processPixel(x, y);
+        };
         if (!dense && sharedWorkset) {
-            for (size_t spanIndex = workset->chromaRowOffsets[y];
-                 spanIndex < workset->chromaRowOffsets[y + 1]; ++spanIndex) {
-                const SparseSpan span = workset->chromaSpans[spanIndex];
-                for (int x = span.begin; x < span.end; ++x)
-                    processPixel(x, y);
-            }
+            for (size_t i = workset->chromaRowOffsets[y]; i < workset->chromaRowOffsets[y + 1]; ++i)
+                span(workset->chromaSpans[i].begin, workset->chromaSpans[i].end);
+        } else if (dense) {
+            span(0, w);
         } else {
-            for (int x = 0; x < w; ++x) {
-                if (activeMask && !dense &&
-                    activeMask[size_t(y) * activeStride + x] == 0)
-                    continue;
-                processPixel(x, y);
-            }
+            for (int x = 0; x < w; ++x)
+                if (activeMask[size_t(y) * activeStride + x]) processPixel(x, y);
         }
         if (metrics)
             gateNanoseconds += static_cast<uint64_t>(

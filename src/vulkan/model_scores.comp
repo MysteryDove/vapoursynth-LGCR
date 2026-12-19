@@ -1,0 +1,66 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "model.glsl"
+
+layout(local_size_x = 32) in;
+shared dvec2 fit[21];
+shared double errors[21];
+shared float energies[21];
+
+void main() {
+    int cell = int(gl_WorkGroupID.x), k = int(gl_LocalInvocationIndex);
+    float energy = model.cells[cell].energy;
+    if (energy < 0.0025) {
+        if (k == 0) model.costs[cell] = dvec4(0);
+        return;
+    }
+
+    double crossTerm = 0.0lf;
+    if (k < 21) {
+        dvec2 uv = dvec2(0);
+        for (int i = 0; i < 25; ++i) {
+            float p = model.candidates[cell][k].values[i];
+            uv += p * vec2(model.cells[cell].u[i], model.cells[cell].v[i]);
+            if (k % 7 != 0) crossTerm += p * model.candidates[cell][k-1].values[i];
+        }
+        fit[k] = uv;
+        energies[k] = model.candidates[cell][k].energy;
+    }
+    barrier();
+
+    if (k < 21) {
+        // Adjacent blur levels span a segment of normalized guides. Check
+        // its interior maximum as well as the sampled endpoints.
+        dvec2 b = fit[k];
+        double explained = dot(b, b);
+        if (k % 7 != 0) {
+            dvec2 a = fit[k-1];
+            double ab = dot(a, b);
+            double first = ab - dot(a, a)*crossTerm;
+            double second = ab - explained*crossTerm;
+            if (first > 0 && second > 0) {
+                double t = first / (first + second);
+                dvec2 z = a + t*(b - a);
+                double len = 1 - 2*t*(1 - t)*(1 - crossTerm);
+                if (len > 1e-6lf) explained = max(explained, dot(z, z) / len);
+            }
+        }
+        errors[k] = clamp(1 - explained / energy, 0, 1);
+    }
+    barrier();
+    if (k != 0) return;
+    dvec3 cost = dvec3(1);
+    float maxEnergy = 0.0;
+    for (int i = 0; i < 7; ++i) {
+        cost = min(cost, dvec3(errors[i], errors[i+7], errors[i+14]));
+        maxEnergy = max(maxEnergy, max(energies[i], max(energies[i+7], energies[i+14])));
+    }
+    double best = min(cost.x, min(cost.y, cost.z));
+    dvec4 entry = dvec4(0);
+    if (best < 0.25 && maxEnergy >= 0.0025) {
+        double weight = min(1.0, energy / 0.015) * (1 - best)*(1 - best) / (1 + best / 0.015lf);
+        vec3 ratio = vec3((cost + 0.0001lf) / (best + 0.0001lf));
+        entry = dvec4(weight * min(vec3(2.0), log(ratio)), weight);
+    }
+    model.costs[cell] = entry;
+}

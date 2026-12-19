@@ -1,0 +1,206 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Six rows cover 192 adjacent pairs. On SM 120 this keeps the
+// displacement fit in registers without compiler-managed shared spills.
+layout(local_size_x=32, local_size_y=6) in;
+
+// Both shoulder polarities use the same test. Work on (U+V)/2 and
+// leave the orthogonal color component intact in the final pass.
+int n = pc.w * pc.h;
+int width = 2 * pc.w;
+float luma(int p) { return pc.d.v[13*n + p]; }
+float tint(int p) { return 0.5 * (pc.d.v[p] + pc.d.v[4*n + p]); }
+float base(int p) { return 0.5 * (pc.d.v[p] - pc.d.v[4*n + p]); }
+float observed(int p) { return 0.5 * (pc.d.v[p + 8*n] + pc.d.v[p + 9*n]); }
+float ramp(float v) { return clamp(v, 0.0, 1.0); }
+
+float coherence(int p, int s, int t, int reach) {
+    vec2 pair = vec2(tint(p-2*s), tint(p+2*s));
+    float scale = max(0.01, max(abs(pair.x), abs(pair.y)));
+    float confidence = 1;
+    for (int side = -1; side <= 1; side += 2) {
+        float best = 0;
+        for (int i = 0; i < 4*reach-1; ++i) {
+            int d = (i+1)/2, shift = ((i & 1) != 0 ? -1 : 1) * min(reach, d);
+            int along = side * min(reach, 2*reach-d);
+            int q = p + shift*s + along*t;
+            float err = abs(luma(q) - luma(p));
+            if (err >= 0.20 || luma(p + (along/2)*t + (shift/2)*s) < 0.55) continue;
+            vec2 diff = abs(vec2(tint(q-2*s), tint(q+2*s)) - pair);
+            best = max(best, min((0.20-err)*20, (1 - max(diff.x, diff.y)/scale)*4));
+            if (best >= 1) break;
+        }
+        confidence = min(confidence, best);
+        if (confidence <= 0) break;
+    }
+    return confidence;
+}
+
+float derivative(int p, int s, bool centered) {
+    if (centered)
+        return (8*(luma(p+s)-luma(p)) + 7*(luma(p+2*s)-luma(p-s)) - (luma(p+3*s)-luma(p-2*s))) / 24;
+    return (15*(luma(p+s)-luma(p-s)) + 6*(luma(p+2*s)-luma(p-2*s)) - (luma(p+3*s)-luma(p-3*s))) / 48;
+}
+
+float gradient(int p, int s, int t, bool mid, bool crossMid) {
+    float a = derivative(p, s, mid), b = derivative(p+t, s, mid);
+    if (crossMid) return 0.5*(a+b);
+    return 0.25*(2*a + derivative(p-t, s, mid) + b);
+}
+
+float score(vec4 m, vec2 a, vec3 tensor, float det, bool vertical, float shoulder) {
+    m.zw -= (1.0/49.0) * m.x * a;
+    m.y -= (1.0/49.0) * m.x * m.x;
+    if ((vertical ? m.w : m.z) * shoulder <= 0) return 0;
+    vec2 delta = tensor.zy * m.zz - tensor.yx * m.ww;
+    return (delta.x*m.z - delta.y*m.w) / max(1e-12, det*m.y);
+}
+
+float field(ivec2 g, bool vertical, float shoulder) {
+    ivec2 c = g/2;
+    if (min(c.x, c.y) < 5 || c.x+5 >= pc.w || c.y+5 >= pc.h) return 1;
+    vec2 energy = vec2(0);
+    for (int i = -16; i < 16; i += 8) {
+        ivec2 q = ivec2(i, -16);
+        for (int j = 0; j < 4; ++j) {
+            ivec2 p = clamp(g+q, ivec2(0), ivec2(width, 2*pc.h)-1);
+            float y = luma(p.y*width+p.x);
+            energy += vec2(y, y*y);
+            q = ivec2(-q.y, q.x);
+        }
+    }
+    float context = ramp((energy.y - energy.x*energy.x/16 - 0.004)*20);
+    bool mx = pc.sx == 0, my = pc.sy == 0;
+    vec2 a = vec2(0);
+    vec3 tensor = vec3(0);
+    vec4 area = vec4(0), sharp = vec4(0), tri = vec4(0);
+    // Fit a local displacement under three aperture assumptions.
+    for (int j = c.y-3; j <= c.y+3; ++j) {
+        for (int i = c.x-3; i <= c.x+3; ++i) {
+            int p = (2*j + int(pc.sy>0))*width + 2*i + int(pc.sx>0);
+            vec2 d = vec2(gradient(p, 1, width, mx, my), gradient(p, width, 1, my, mx));
+            a += d;
+            tensor += d.xxy * d.xyy;
+            int r = j*pc.w + i;
+            float v = observed(r);
+            vec2 lap = vec2(observed(r-1)+observed(r+1), observed(r-pc.w)+observed(r+pc.w)) - 2*v;
+            float u = v + dot(lap, vec2(mx ? 1 : 2, my ? 1 : 2))/32;
+            float t = v - dot(lap, vec2(mx, my))/16;
+            area += v * vec4(1,v,d);
+            sharp += u * vec4(1,u,d);
+            tri += t * vec4(1,t,d);
+        }
+    }
+    tensor += vec3(1e-5, 0, 1e-5) - (1.0/49.0)*a.xxy*a.xyy;
+    float det = tensor.x*tensor.z - tensor.y*tensor.y;
+    float fit = max(max(score(area,a,tensor,det,vertical,shoulder),
+                        score(sharp,a,tensor,det,vertical,shoulder)),
+                        score(tri,a,tensor,det,vertical,shoulder));
+    return mix(ramp((fit-0.9964)/0.002), ramp((fit-0.10)/0.15), context);
+}
+
+float coverage(int k, float shift) { return shift == 0 || k == 1 ? 0.5 : 0.25; }
+
+// Bound the effect on each observed sample that covers this pixel.
+float residualScale(ivec2 g, float delta) {
+    const float budget = 2.0/255.0;
+    if (abs(delta)*0.25 <= budget) return 1;
+    ivec2 size = ivec2(pc.w,pc.h), first = g/2, last = first;
+    vec2 shift = vec2(pc.sx, pc.sy);
+    for (int k = 0; k < 2; ++k) {
+        if (shift[k] < 0 && g[k]%2 == 1 && last[k]+1 < size[k]) ++last[k];
+        if (shift[k] > 0 && g[k]%2 == 0 && first[k] > 0) --first[k];
+    }
+    float scale = 1;
+    for (int y = first.y; y <= last.y; ++y) {
+        for (int x = first.x; x <= last.x; ++x) {
+            int left = 2*x - int(pc.sx < 0), top = 2*y - int(pc.sy < 0);
+            float change = delta*coverage(g.x-left,pc.sx)*coverage(g.y-top,pc.sy);
+            if (abs(change) <= budget) continue;
+            float predicted = 0;
+            for (int r = 0; r < (pc.sy == 0 ? 2 : 3); ++r) {
+                int yy = clamp(top+r,0,2*pc.h-1);
+                float row = 0;
+                for (int k = 0; k < (pc.sx == 0 ? 2 : 3); ++k)
+                    row += coverage(k,pc.sx)*tint(yy*width + clamp(left+k,0,width-1));
+                predicted += coverage(r,pc.sy)*row;
+            }
+            float err = predicted - observed(y*pc.w+x);
+            scale = min(scale, (budget + 2*max(0, sign(change)*err))/abs(change));
+        }
+    }
+    return scale;
+}
+
+float shoulder(int p, int d) {
+    float a = tint(p+d), b = tint(p+2*d), c = tint(p+3*d);
+    return abs(a+b) >= abs(b+c) ? a+b : b+c;
+}
+
+void inspect(ivec2 g, int p, bool vertical, float peak, float contrast) {
+    int s = vertical ? width : 1;
+    if (peak < max(luma(p-s),luma(p+s))) return;
+    float sat = max(abs(pc.d.v[p]), abs(pc.d.v[p+4*n]));
+    if (sat >= 0.075) return;
+    float outer = max(abs(tint(p-4*s)),abs(tint(p+4*s)));
+    if (outer >= 0.045) return;
+    float a = shoulder(p,-s), b = shoulder(p,s);
+    if (a*b >= 0) return;
+    float weak = min(abs(a),abs(b)), strong = max(abs(a),abs(b));
+    float evidence = ramp(2 - 10*abs(tint(p))/(weak+strong)) * ramp((weak-0.015)*50) *
+        ramp((0.16-strong)*20) * ramp((0.075-sat)*40) * ramp((contrast-0.14)*8) *
+        ramp((peak-0.76)*10) * ramp((0.045-outer)*60);
+    float confidence = ramp((evidence-0.125)/0.875);
+    if (confidence <= 0) return;
+    float l = base(p-4*s), r = base(p+4*s), c = base(p);
+    float support = ramp((abs(l-r)-0.012)*32) * ramp(max(min(l,r)-c, c-max(l,r))*32);
+    if (support <= 0) return;
+    ivec2 margin = min(g,ivec2(width, 2*pc.h)-1-g);
+    ivec2 m = vertical ? margin.yx : margin;
+    float coherentStroke = coherence(p,s,vertical ? 1 : width,min(8,min(m.x-2,m.y)));
+    if (coherentStroke >= 1) return;
+    float fit = field(g,vertical,a);
+    if (fit <= 0) return;
+    for (int i = -3; i <= 3; ++i) {
+        int q = p+i*s;
+        float v = tint(q);
+        float opposed = ramp(-v*tint(p-i*s)/(v*v + 1e-6));
+        float weight = confidence*ramp((luma(q)-0.45)*5)*(abs(i)==3 ? 0.55 : 1.0)*(0.6 + 0.4*opposed);
+        if (weight <= 0) continue;
+        float proposed = fit*weight*(1-coherentStroke)*support;
+        ivec2 loc = g + (vertical ? ivec2(0,i) : ivec2(i,0));
+        float value = proposed * residualScale(loc, proposed*v);
+        if (value > 0) atomicMax(U32(pc.d).v[37*n+q], floatBitsToUint(value));
+    }
+}
+
+vec2 readPair(int p) {
+    return vec2(luma(p), luma(p+1));
+}
+
+void main() {
+    // Each invocation covers two adjacent luma pixels. The even width
+    // and four-pixel border keep every pair entirely inside or outside.
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    g.x *= 2;
+    if (uint(g.x-4) >= uint(width-8) || uint(g.y-4) >= uint(2*pc.h-8)) return;
+    int p = g.y*width + g.x;
+    vec2 peak = readPair(p);
+    if (max(peak.x, peak.y) <= 0.76) return;
+    vec2 cx = peak - max(readPair(p-4), readPair(p+4));
+    vec2 cy = peak - max(readPair(p-4*width), readPair(p+4*width));
+    if (max(max(cx.x, cx.y), max(cy.x, cy.y)) <= 0.14) return;
+
+    // The pair may pass on just one pixel or direction. Test each
+    // candidate separately before running the displacement fit.
+    [[dont_unroll]] for (int i = 0; i < 4; ++i) {
+        int lane = i/2;
+        bool vertical = (i & 1) != 0;
+        float contrast = vertical ? cy[lane] : cx[lane];
+        if (peak[lane] > 0.76 && contrast > 0.14)
+            inspect(g + ivec2(lane, 0), p+lane, vertical, peak[lane], contrast);
+    }
+}
