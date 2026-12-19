@@ -1267,16 +1267,18 @@ bool launchV4(void *native, V4Job j, float *d) {
         });
         dispatch([&](auto type) {
             Output<decltype(type)> dst{{j.dst[1], j.dst[2]}, float(peak)};
-            auto apply = [&](auto sparse) {
-                launchStrips(h, [&](int start, int rows) {
-                    update<decltype(type), decltype(sparse)::value><<<dim3(blocks, rows, 2), strip, 0, s>>>(
+            // Infer the sample type from dst. NVCC with MSVC loses the
+            // outer generic lambda parameter inside nested launches.
+            launchStrips(h, [&](int start, int rows) {
+                auto apply = [&](auto sparse) {
+                    update<decltype(sparse)::value><<<dim3(blocks, rows, 2), strip, 0, s>>>(
                         j.bp, d, d + 11 * n, model, j.inputs + 8 * n, dst, marked, projected, start);
-                });
-            };
-            if (fringe)
-                apply(std::true_type{});
-            else
-                apply(std::false_type{});
+                };
+                if (fringe)
+                    apply(std::true_type{});
+                else
+                    apply(std::false_type{});
+            });
         });
     }
     if (fringe) {

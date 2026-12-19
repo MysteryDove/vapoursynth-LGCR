@@ -243,7 +243,7 @@ template <class T> struct Output {
             row[x] = T(fminf(peak, fmaxf(0.f, __fmaf_rn(value, peak, .5f * peak) + .5f)));
     }
 };
-template <typename T, bool SparseFinish>
+template <bool SparseFinish, typename T>
 __global__ void update(BPLaunch b, const float *data, const float *residuals, const float *model,
                        const float *observed, Output<T> dst, const unsigned *marked, float *projected,
                        int firstRow) {
