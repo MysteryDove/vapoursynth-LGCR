@@ -3,9 +3,13 @@
 **MysteryDove**  
 [github.com/MysteryDove](https://github.com/MysteryDove)
 
-Working paper, version 0.1, 2026-08-09
+Working paper, version 0.2, 2026-12-19
 
 Reference revision: Git tag `paper-v0.1`.
+
+The tag identifies the original study through Section 3.8. Sections 3.9–3.11
+report follow-up experiments on the current implementation. The original
+tables, protocol and archived observations are unchanged.
 
 > Status: the controlled synthetic study is reproducible, but the licensed
 > animation/natural-image corpus is not yet populated. This draft does not
@@ -605,6 +609,156 @@ statistics. The synthetic results establish controlled behavior only. They do
 not establish that released animation contains the assumed edge distribution
 or that viewers prefer any reconstruction.
 
+### 3.9 Algo 7 and the current default
+
+`Recon` defaults to Algo 7 with Spline36, strength 0.8 and up to one
+adaptive back-projection (BP) step for same-size 4:2:0 reconstruction.
+We evaluated this configuration separately after the original analysis.
+This exploratory comparison changes both the reconstruction method and
+the base kernel. The original held-out comparisons retain their original
+method definitions.
+
+**Reconstruction.** Algo 7 starts from the constrained detail transfer in
+Section 2.5. The primary guide uses the overlap of a two-pixel aperture with
+each unit pixel cell, including fractional coverage at the reported chroma
+location. The earlier half-open box model remains available for replication.
+A local regression compares predictions of sampled chroma from sharp and
+blurred luma. Evidence for partial blur or conflicting gradient directions
+reduces the extra correction toward the Algo 6 estimate.
+
+Let $z$ denote this estimate after refinement, $c$ the input chroma and
+$D$ a frame-specific mixture of area, Lanczos3 and triangular sampling
+operators. The update projects the residual $c-Dz$ back onto the output
+grid using normalized transpose weights. A frame-level estimate can
+suppress the step when compression or model uncertainty is high. Local
+gain depends on residual energy, chroma contrast and prior corrections.
+A joint U/V direction check and local bounds limit excursions. Optional
+collaborative filtering was disabled throughout this comparison.
+
+**Protocol.** We used 64 single-edge scenes (seeds 24000–24063) and 128
+mixed scenes (25000–25127), each 96 × 96 pixels. Clean inputs crossed
+four sampling filters (area, Lanczos3, triangle and bicubic) with left
+and centered siting. For compression tests we used the first two filters
+and encoded mixed scenes as 8-bit intra-only H.264 with x264 at three
+quantizers. We mapped decoded samples to P16 for reconstruction. These
+tests measure the effect of 8-bit compression, with no evidence about
+native 16-bit codecs.
+
+We averaged absolute U and V errors inside a four-pixel horizontal band
+on either side of the known single edge. For mixed scenes we used a 7 × 7
+dilation of pixels whose joint chroma gradient magnitude exceeded 0.03.
+We excluded the outer six pixels in both cases. We averaged conditions
+within each seed before resampling paired seeds 4,000 times. The last
+column gives the percentile interval for the new default minus the
+previous Algo 2 and Lanczos3 default. All entries are in units of
+$10^{-3}$ chroma MAE. The BP ablation uses the same Algo 7 and Spline36
+settings with the projection step disabled.
+
+| Scene | Previous default | BP disabled | New default | Paired 95% interval |
+|---|---:|---:|---:|---:|
+| Single edge, clean | 21.868 | 15.426 | 14.676 | [−9.002, −5.444] |
+| Mixed, clean | 6.884 | 6.161 | 5.339 | [−1.693, −1.399] |
+| Mixed, QP 22 | 8.311 | 7.672 | 7.384 | [−1.051, −0.807] |
+| Mixed, QP 34 | 14.773 | 14.280 | 14.280 | [−0.544, −0.445] |
+| Mixed, QP 40 | 19.417 | 19.004 | 19.004 | [−0.452, −0.376] |
+
+The BP ablation accounts for 0.822 of the 1.545 reduction in clean
+mixed-scene error at the displayed precision. At QP 34 and 40 the two
+Algo 7 columns coincide. Spline16 gave lower mixed-scene errors at all
+three compressed settings (7.311, 14.063 and 18.722). On single edges,
+mean bleed mass fell from 0.03134 to 0.02122 and ringing mass from
+0.00419 to 0.00303. These averages conceal failures. Isoluminant edge
+MAE rose from 0.02938 to 0.02975, and ringing mass on misaligned edges
+rose from 0.00438 to 0.00565. The experiment does not establish
+subjective or temporal improvements.
+
+The [evaluation script](../evaluation/v4_defaults.py) regenerates all
+36,864 observations across twelve configurations. Commands appear under
+[Reproducibility and Data Availability](#reproducibility-and-data-availability).
+
+### 3.10 When does fringe suppression remove intended color?
+
+Algo 8 adds an optional correction for opposing magenta and green tints
+around narrow highlights. It tests whether a displacement persists in a
+neighborhood, protects strokes that continue along the edge, and limits
+changes that increase disagreement with the sampled chroma. On accepted
+pixels, a guard limits increases in the magnitude of $(U+V)/2$ during BP.
+A second step attenuates the remaining tint. Both subtract the same amount
+from U and V, preserving Y and the U−V component before quantization.
+
+We used [paired short strokes](../evaluation/fringe_lines.py) with identical
+luma, endpoints and background. One member carried a displacement proportional
+to the difference between two shifted luma profiles. The other had deliberately
+painted shoulders of opposite hue. The reference removed the displacement
+and retained the paint. We crossed 36 orientations at 5° intervals with two
+phases and two sampling filters (area and Lanczos3), using left-sited P16.
+Each entry is mean absolute U/V error within four pixels of the stroke axis
+along its visible length, in 8-bit code units. Lower is better.
+
+| Target | Cases | Algo 7 | BP guard only | Algo 8 |
+|---|---:|---:|---:|---:|
+| Remove displacement | 144 | 6.353 | 6.352 | 4.073 |
+| Preserve painted shoulders | 144 | 1.074 | 1.074 | 1.135 |
+
+Algo 8 reduced error on all 144 displaced strokes. It increased error on
+10 painted strokes and left the other 134 unchanged in the measured band.
+On a separate set of 864 uninterrupted lines with one or two hues, the
+measured samples were identical to Algo 7. These are variations of a few
+geometries. Their counts cannot estimate how often the filter will mistake
+paint for a fringe in released material. Short two-tone details remain a
+reason to inspect the result before enabling Algo 8.
+
+### 3.11 Downsampling and temporal reconstruction
+
+**Downsampling.** The optional `Downsample(quality=3)` uses joint chroma
+gradients to distinguish isolated strokes from repeating patterns, even at
+constant luma. A narrow pulse receives a blend of local and averaged color.
+Soft transitions receive a correction near their shoulders. We compared
+two development builds of this mode, holding Spline36 and strength 1 fixed.
+The earlier build lacked the pulse and shoulder refinements and used a
+wider transition at the frequency cutoff. Mode 0 remains the default.
+
+We generated 96 × 96 float images with chroma endpoints (−0.25, 0.20)
+and (0.25, −0.20). We crossed 13 angles, four phases and six chroma
+locations. After bilinear reconstruction we measured only error toward
+the color across the boundary, one to six pixels outside the stroke or
+transition. Averaged over U and V in 8-bit code units, bleed fell from
+2.188 to 1.939 for one-pixel lines, from 1.543 to 1.451 for three-pixel
+lines and from 0.119 to 0.108 for four-pixel ramps. Steps stayed at 1.441.
+The average hides a 4.1% increase on centered ramps. On a separate test
+with partially covered lines and centered siting, the mean difference
+after aligning a one-pixel pan rose from 1.175 to 1.236. Reduced bleed
+therefore does not guarantee greater stability in motion.
+
+**Temporal reconstruction.** `TRecon` retains Algo 2 as its default.
+With Algo 7 or 8 it reconstructs each frame, searches integer displacements
+on 16 × 16 luma blocks and checks luma and chroma agreement before blending
+U and V. Scene-change flags bound the reference window. We compared an
+intermediate implementation with CUDA spatial reconstruction and CPU
+motion search and fusion against the same pipeline with both temporal
+stages on CUDA. Across 660 test frames, 8-, 10-, 12-, 14- and 16-bit integer
+samples agreed exactly. The maximum absolute float difference was
+$2.98 \times 10^{-8}$. This measures implementation agreement only.
+
+We timed a repeated six-frame horizontal pan from one still at 3840 × 2160
+in YUV420P16, with one neighbor on each side, a six-pixel search radius
+and `tsad=0.02`. The system used Linux, a Ryzen 9 5950X and an RTX 5080
+over PCIe 4.0 ×16. Four workers kept eight requests in flight. The table
+gives median completed frames per second over six warmed runs, with CUDA
+synchronized at both timing boundaries. Input conversion, decoding and
+display were excluded.
+
+| Frame path | Algo 7, CPU temporal | Algo 7, CUDA temporal | Algo 8, CPU temporal | Algo 8, CUDA temporal |
+|---|---:|---:|---:|---:|
+| R78 host frames | 47.2 | 270.4 | 47.6 | 269.6 |
+| Classic A15, automatic page locking | 50.9 | 444.8 | 50.4 | 440.1 |
+| R81 GPU frames | unavailable | 442.3 | unavailable | 423.0 |
+
+R81 kept pixels on the GPU, with a 12-byte model readback per spatial
+reconstruction for adaptive BP. Including upload and download in a
+separate Algo 7 run gave 185.9 frames per second. The single-image workload,
+frame reuse and memory path limit how far these timings generalize.
+
 ## 4. Discussion
 
 ### 4.1 Answers to the research questions
@@ -810,11 +964,30 @@ specified in the publication plan.
 
 Source code and evaluation scripts are hosted at
 [MysteryDove/vapoursynth-LGCR](https://github.com/MysteryDove/vapoursynth-LGCR).
-The exact protocol is in `evaluation/protocol.md`; parameters are in
-`evaluation/config.json`; raw rows and generated reports are in
-`evaluation/results/`. Synthetic scenes are generated from fixed seeds and do
-not require external data. Real media are intentionally not bundled; their
-admission contract and empty manifests are under `evaluation/corpora/`.
+The original [protocol](../evaluation/protocol.md), [parameters](../evaluation/config.json)
+and [archived results](../evaluation/results/) belong to `paper-v0.1`.
+Run `python3 -m evaluation.check_paper` to check the original tables.
+The admission contract and empty real-domain manifests are under
+`evaluation/corpora/`.
+
+To reproduce Sections 3.9 and 3.10 on Linux, install VapourSynth, NumPy,
+SciPy, Meson and FFmpeg with libx264. From the repository root run
+
+```sh
+meson setup build -Dtests=false
+meson compile -C build
+export LGCR_PLUGIN="$PWD/build/liblgcr.so" OPENBLAS_NUM_THREADS=1
+python3 -m evaluation.v4_defaults --out build/p16
+python3 -m evaluation.fringe_lines --plugin "$LGCR_PLUGIN" --label current \
+    --out build/lines --compact --no-charts
+```
+
+The two commands write fresh measurements under `build/`. Section 3.11
+records local engineering comparisons. The intermediate builds and timing
+source image are outside the archive. The [downsampling tests](../test/test_downsample.py)
+check stroke bleed, phase stability and ramp error on smaller fixtures.
+The [benchmark](../test/benchmark.py) accepts `--mode throughput --preset filters`
+and a user-supplied image for measuring the current build.
 
 ## References
 
